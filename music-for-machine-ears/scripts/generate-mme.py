@@ -46,6 +46,32 @@ RHYTHM_MIN_ACTIVITY_RATIO = 5e-3
 ENERGY_THRESH_DEFAULT = {"low": 0.05, "high": 0.10}
 BRIGHT_THRESH_DEFAULT = {"dark": 1500.0, "bright": 2200.0}
 BRIGHTNESS_SILENCE_RATIO = 1e-3  # -60 dB relative to peak frame level
+ROLLOFF_PERCENT = 0.85
+SPECTRAL_BANDS_HZ = [
+    ("low_20_250", 20.0, 250.0),
+    ("low_mid_250_1000", 250.0, 1000.0),
+    ("high_mid_1000_4000", 1000.0, 4000.0),
+    ("high_4000_8000", 4000.0, 8000.0),
+]
+
+# Salient pitch contour is a confidence-gated periodic-pitch proxy, not an
+# exact melody transcript. The range intentionally favors ordinary musical
+# fundamentals while avoiding very high partials that are often harmonics.
+PITCH_FMIN_HZ = 70.0
+PITCH_FMAX_HZ = 1600.0
+PITCH_CANDIDATE_PEAKS = 12
+PITCH_MAX_SUBHARMONIC = 5
+PITCH_HARMONIC_WEIGHTS = (1.0, 0.62, 0.45, 0.35, 0.28, 0.23)
+PITCH_CONFIDENCE_GATE = 0.18
+PITCH_MIN_VOICED_FRACTION = 0.15
+PITCH_SILENCE_RATIO = 1e-3
+
+# Local pulse is deliberately causal: each one-second estimate uses a trailing
+# window ending at that second and never sees future audio.
+LOCAL_PULSE_WINDOW_S = 12.0
+LOCAL_PULSE_MIN_CONTEXT_S = 6.0
+LOCAL_PULSE_CONFIDENCE_GATE = 0.65
+LOCAL_PULSE_MIN_BEATS = 4
 
 NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
 MAJOR_KEY_NAMES = ["C","Db","D","Eb","E","F","F#","G","Ab","A","Bb","B"]
@@ -110,12 +136,39 @@ def _ffmpeg_to_temp_wav(path):
         raise
 
 
+def _ffmpeg_to_temp_wav_preserve_channels(path):
+    """Convert to conventional PCM WAV without forcing a mono downmix."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required to repair/convert this audio file but is not installed.")
+    fd, tmp = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", path, "-ar", "44100", "-sample_fmt", "s16", tmp],
+            capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg conversion failed: {result.stderr[:500]}")
+        return tmp, lambda: os.path.exists(tmp) and os.unlink(tmp)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def _ensure_wav(path):
     """If path is not a WAV file, convert to a temp WAV via ffmpeg. Returns (wav_path, cleanup_fn)."""
     ext = os.path.splitext(path)[1].lower()
     if ext in (".wav", ".wave"):
         return path, lambda: None
     return _ffmpeg_to_temp_wav(path)
+
+
+def _ensure_wav_channels(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".wav", ".wave"):
+        return path, lambda: None
+    return _ffmpeg_to_temp_wav_preserve_channels(path)
 
 
 def load_audio_mono(path):
@@ -138,6 +191,27 @@ def load_audio_mono(path):
         if max_abs > 1.5:
             y = y / max_abs
         return y.astype(np.float32), int(sr)
+
+
+def load_audio_channels(path):
+    """Load audio as float32 shape (samples, channels), preserving channels."""
+    if HAS_SF:
+        y, sr = sf.read(path, always_2d=True)
+        return y.astype(np.float32), int(sr)
+
+    sr, y = wavfile.read(path)
+    original_dtype = y.dtype
+    y = y.astype(np.float32)
+    if np.issubdtype(original_dtype, np.integer):
+        info = np.iinfo(original_dtype)
+        scale = float(max(abs(info.min), abs(info.max)))
+        if scale > 0:
+            y /= scale
+    elif np.max(np.abs(y)) > 1.5:
+        y /= float(np.max(np.abs(y)) + 1e-9)
+    if y.ndim == 1:
+        y = y[:, None]
+    return y.astype(np.float32), int(sr)
 
 def load_audio_with_fallback(path):
     """Load audio robustly, repairing/converting with ffmpeg when needed."""
@@ -165,6 +239,34 @@ def load_audio_with_fallback(path):
         repair_cleanup()
         cleanup()
 
+
+def load_audio_channels_with_fallback(path):
+    """Load audio while preserving channels; use ffmpeg repair/conversion if needed."""
+    wav_path, cleanup = _ensure_wav_channels(path)
+    repair_cleanup = lambda: None
+    try:
+        try:
+            return load_audio_channels(wav_path)
+        except (Exception, MemoryError) as first_error:
+            if not shutil.which("ffmpeg"):
+                raise
+            fd, repaired_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            repair_cleanup = lambda: os.path.exists(repaired_path) and os.unlink(repaired_path)
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", wav_path, "-ar", "44100", "-sample_fmt", "s16", repaired_path],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Could not load audio directly ({first_error}) or repair it with ffmpeg ({result.stderr[:500]})."
+                )
+            return load_audio_channels(repaired_path)
+    finally:
+        repair_cleanup()
+        cleanup()
+
 def resample_to_22050(y, sr):
     if sr == SR_TARGET:
         return y, sr
@@ -174,6 +276,15 @@ def resample_to_22050(y, sr):
     down = sr // g
     y_rs = signal.resample_poly(y, up, down).astype(np.float32)
     return y_rs, SR_TARGET
+
+
+def resample_channels_to_22050(y, sr):
+    if sr == SR_TARGET:
+        return y, sr
+    g = math.gcd(sr, SR_TARGET)
+    up = SR_TARGET // g
+    down = sr // g
+    return signal.resample_poly(y, up, down, axis=0).astype(np.float32), SR_TARGET
 
 def stft_mag(y, sr):
     # SciPy STFT (consistent with N_FFT/HOP)
@@ -210,6 +321,40 @@ def spectral_centroid(f, mag):
             0.0,
         )
     return centroid
+
+
+def spectral_flatness(mag):
+    """Geometric/arithmetic power ratio: near 0 tonal, near 1 noise-like."""
+    power = np.maximum(mag.astype(float) ** 2, 1e-20)
+    geo = np.exp(np.mean(np.log(power), axis=0))
+    arithmetic = np.mean(power, axis=0)
+    return np.clip(geo / (arithmetic + 1e-20), 0.0, 1.0)
+
+
+def spectral_rolloff(f, mag, percent=ROLLOFF_PERCENT):
+    power = np.maximum(mag.astype(float) ** 2, 0.0)
+    cumulative = np.cumsum(power, axis=0)
+    totals = cumulative[-1, :] if cumulative.shape[0] else np.zeros(mag.shape[1], dtype=float)
+    targets = totals * float(percent)
+    out = np.zeros(mag.shape[1], dtype=float)
+    for i in range(mag.shape[1]):
+        if totals[i] <= 1e-20:
+            continue
+        idx = int(np.searchsorted(cumulative[:, i], targets[i], side="left"))
+        idx = min(max(idx, 0), len(f) - 1)
+        out[i] = float(f[idx])
+    return out
+
+
+def spectral_band_ratios(f, mag):
+    power = np.maximum(mag.astype(float) ** 2, 0.0)
+    total = np.sum(power, axis=0) + 1e-20
+    out = {}
+    for name, lo, hi in SPECTRAL_BANDS_HZ:
+        mask = (f >= lo) & (f < hi)
+        band = np.sum(power[mask, :], axis=0) if np.any(mask) else np.zeros(mag.shape[1])
+        out[name] = np.clip(band / total, 0.0, 1.0)
+    return out
 
 def spectral_flux(mag):
     # positive differences between successive frames
@@ -459,6 +604,223 @@ def analyze_rhythm(mag, t_frames, frame_rate):
         "note": note,
     }
 
+def _hz_to_midi(hz):
+    if hz is None or hz <= 0:
+        return None
+    return float(69.0 + 12.0 * math.log2(float(hz) / 440.0))
+
+
+def _midi_to_hz(midi):
+    return float(440.0 * (2.0 ** ((float(midi) - 69.0) / 12.0)))
+
+
+def salient_pitch_frames(f, mag, frame_rms):
+    """Estimate a confidence-gated salient periodic pitch for each STFT frame.
+
+    This is intentionally not called melody extraction. It scores candidate
+    fundamentals by harmonic support and can follow whichever periodic line is
+    most salient in a dense mix. Ambiguous/noisy frames are left unvoiced.
+    """
+    frame_rms = np.asarray(frame_rms, dtype=float)
+    frame_count = mag.shape[1] if mag.ndim == 2 else 0
+    pitch_hz = np.full(frame_count, np.nan, dtype=float)
+    confidence = np.zeros(frame_count, dtype=float)
+    if frame_count == 0 or frame_rms.size == 0:
+        return pitch_hz, confidence
+
+    peak_level = float(np.max(frame_rms)) if frame_rms.size else 0.0
+    pitch_mask = (f >= PITCH_FMIN_HZ) & (f <= max(PITCH_FMAX_HZ * 2.0, 3000.0))
+    if not np.any(pitch_mask) or peak_level <= 1e-12:
+        return pitch_hz, confidence
+    freqs = np.asarray(f[pitch_mask], dtype=float)
+
+    for frame_idx in range(frame_count):
+        if frame_rms[frame_idx] < peak_level * PITCH_SILENCE_RATIO:
+            continue
+        frame = np.asarray(mag[:, frame_idx], dtype=float)
+        region = frame[pitch_mask]
+        region_peak = float(np.max(region)) if region.size else 0.0
+        if region_peak <= 1e-12:
+            continue
+
+        peaks, _ = signal.find_peaks(region, prominence=region_peak * 0.01)
+        if peaks.size == 0:
+            peaks = np.array([int(np.argmax(region))])
+        peaks = peaks[np.argsort(region[peaks])[-PITCH_CANDIDATE_PEAKS:]]
+
+        # Quantize candidate fundamentals to half-semitone cells only for
+        # de-duplication. The returned frequency is still continuous enough for
+        # contour work, while nearby FFT-bin variants do not count as separate
+        # competitors and artificially destroy confidence.
+        candidate_by_cell = {}
+        for peak_idx in peaks:
+            peak_hz = float(freqs[int(peak_idx)])
+            for harmonic in range(1, PITCH_MAX_SUBHARMONIC + 1):
+                candidate_hz = peak_hz / harmonic
+                if not (PITCH_FMIN_HZ <= candidate_hz <= PITCH_FMAX_HZ):
+                    continue
+                midi = _hz_to_midi(candidate_hz)
+                cell = round(midi * 2.0) / 2.0
+                candidate_by_cell[cell] = _midi_to_hz(cell)
+
+        scored = []
+        for candidate_hz in candidate_by_cell.values():
+            score = 0.0
+            supported = 0
+            for harmonic, weight in enumerate(PITCH_HARMONIC_WEIGHTS, start=1):
+                harmonic_hz = candidate_hz * harmonic
+                if harmonic_hz > float(f[-1]):
+                    break
+                value = float(np.interp(harmonic_hz, f, frame, left=0.0, right=0.0))
+                score += weight * value
+                if value > 0.05 * region_peak:
+                    supported += 1
+            scored.append((score, candidate_hz, supported))
+
+        if not scored:
+            continue
+        scored.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_hz, supported = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        dominance = max(0.0, (best_score - second_score) / (best_score + 1e-12))
+        support_factor = 0.6 + 0.4 * min(1.0, supported / 3.0)
+        strength_factor = min(1.0, best_score / (region_peak + 1e-12))
+        conf = float(np.clip(dominance * support_factor * strength_factor, 0.0, 1.0))
+        pitch_hz[frame_idx] = best_hz
+        confidence[frame_idx] = conf
+
+    return pitch_hz, confidence
+
+
+def salient_pitch_1hz(pitch_hz_frames, confidence_frames, t_frames, duration_s):
+    n = int(math.ceil(duration_s))
+    hz_out, midi_out, conf_out, voiced_fraction, delta_out, contour = [], [], [], [], [], []
+    previous_midi = None
+    for second in range(n):
+        mask = (t_frames >= second) & (t_frames < second + 1)
+        pitches = np.asarray(pitch_hz_frames[mask], dtype=float)
+        confs = np.asarray(confidence_frames[mask], dtype=float)
+        valid = np.isfinite(pitches) & (pitches > 0.0) & (confs >= PITCH_CONFIDENCE_GATE)
+        fraction = float(np.mean(valid)) if valid.size else 0.0
+        voiced_fraction.append(fraction)
+        if valid.size == 0 or fraction < PITCH_MIN_VOICED_FRACTION:
+            hz_out.append(None); midi_out.append(None); conf_out.append(0.0); delta_out.append(None); contour.append("unknown")
+            continue
+
+        midi_values = 69.0 + 12.0 * np.log2(pitches[valid] / 440.0)
+        midi = float(np.median(midi_values))
+        hz = _midi_to_hz(midi)
+        conf = float(np.median(confs[valid]))
+        delta = None if previous_midi is None else float(midi - previous_midi)
+        if delta is None:
+            label = "established"
+        elif delta > 0.75:
+            label = "rising_or_upward_jump"
+        elif delta < -0.75:
+            label = "falling_or_downward_jump"
+        else:
+            label = "roughly_stable"
+        hz_out.append(hz); midi_out.append(midi); conf_out.append(conf); delta_out.append(delta); contour.append(label)
+        previous_midi = midi
+
+    reliable = [x for x in hz_out if x is not None]
+    return {
+        "available": bool(reliable),
+        "method": "harmonic-salience salient periodic pitch proxy; not exact melody transcription",
+        "confidence_gate": float(PITCH_CONFIDENCE_GATE),
+        "min_voiced_fraction_per_second": float(PITCH_MIN_VOICED_FRACTION),
+        "frequency_range_hz": [float(PITCH_FMIN_HZ), float(PITCH_FMAX_HZ)],
+        "time_series_1hz": {
+            "t_s": list(range(n)),
+            "salient_pitch_hz": [None if x is None else float(x) for x in hz_out],
+            "salient_pitch_midi": [None if x is None else float(x) for x in midi_out],
+            "pitch_confidence": [float(x) for x in conf_out],
+            "voiced_fraction": [float(x) for x in voiced_fraction],
+            "delta_semitones_from_previous_valid": [None if x is None else float(x) for x in delta_out],
+            "contour": contour,
+        },
+        "summary": {
+            "seconds_with_reliable_pitch": int(len(reliable)),
+            "reliable_fraction": float(len(reliable) / n) if n else 0.0,
+        },
+        "note": "A salient pitch can belong to voice, bass, melody, or another prominent periodic source; identity is not inferred.",
+    }
+
+
+def _prepare_local_rhythm_segment(raw_flux, frame_rate):
+    x = np.asarray(raw_flux, dtype=float)
+    if x.size < 3:
+        return np.zeros_like(x)
+    detrend_win = max(1, int(round(RHYTHM_DETREND_S * frame_rate)))
+    if detrend_win > 1:
+        baseline = ndimage.uniform_filter1d(x, size=detrend_win, mode="nearest")
+        x = np.maximum(x - baseline, 0.0)
+    sd = float(np.std(x))
+    if not np.isfinite(sd) or sd <= 1e-12:
+        return np.zeros_like(x)
+    return x / sd
+
+
+def local_pulse_1hz(mag, t_frames, frame_rate, duration_s):
+    """Causal trailing-window pulse estimate. Future audio is never consulted."""
+    n = int(math.ceil(duration_s))
+    tempo, confidence, reliable, context = [], [], [], []
+    if mag.size == 0:
+        return {
+            "method": "causal trailing-window rhythm estimate",
+            "window_s": float(LOCAL_PULSE_WINDOW_S),
+            "min_context_s": float(LOCAL_PULSE_MIN_CONTEXT_S),
+            "confidence_gate": float(LOCAL_PULSE_CONFIDENCE_GATE),
+            "time_series_1hz": {"t_s": list(range(n)), "tempo_bpm": [None] * n, "confidence": [0.0] * n, "pulse_reliable": [False] * n, "context_s": [0.0] * n},
+            "summary": {"reliable_fraction": 0.0, "median_reliable_bpm": None},
+        }
+
+    log_mag = np.log1p(RHYTHM_GAMMA * np.maximum(mag.astype(float), 0.0))
+    raw_flux = np.concatenate([[0.0], np.sum(np.maximum(np.diff(log_mag, axis=1), 0.0), axis=0)])
+
+    for second in range(n):
+        end_s = min(float(duration_s), float(second + 1))
+        start_s = max(0.0, end_s - LOCAL_PULSE_WINDOW_S)
+        context_s = end_s - start_s
+        context.append(float(context_s))
+        if context_s < LOCAL_PULSE_MIN_CONTEXT_S:
+            tempo.append(None); confidence.append(0.0); reliable.append(False); continue
+
+        mask = (t_frames >= start_s) & (t_frames < end_s)
+        segment = _prepare_local_rhythm_segment(raw_flux[mask], frame_rate)
+        period, estimated_bpm, periodicity = estimate_rhythm_period(segment, frame_rate)
+        beat_frames, _ = track_beats_dp(segment, period)
+        conf, _ = rhythm_confidence(segment, beat_frames, periodicity)
+        beat_times = [float(i) / frame_rate for i in beat_frames]
+        tracked_bpm = tempo_from_tracked_beats(beat_times)
+        bpm = tracked_bpm if tracked_bpm is not None else estimated_bpm
+        ok = bool(conf >= LOCAL_PULSE_CONFIDENCE_GATE and len(beat_frames) >= LOCAL_PULSE_MIN_BEATS and bpm is not None)
+        tempo.append(float(bpm) if ok else None)
+        confidence.append(float(conf))
+        reliable.append(ok)
+
+    valid_bpms = [b for b in tempo if b is not None]
+    return {
+        "method": "causal trailing-window rhythm estimate; each second uses only audio already elapsed",
+        "window_s": float(LOCAL_PULSE_WINDOW_S),
+        "min_context_s": float(LOCAL_PULSE_MIN_CONTEXT_S),
+        "confidence_gate": float(LOCAL_PULSE_CONFIDENCE_GATE),
+        "min_beats": int(LOCAL_PULSE_MIN_BEATS),
+        "time_series_1hz": {
+            "t_s": list(range(n)),
+            "tempo_bpm": tempo,
+            "confidence": confidence,
+            "pulse_reliable": reliable,
+            "context_s": context,
+        },
+        "summary": {
+            "reliable_fraction": float(sum(reliable) / n) if n else 0.0,
+            "median_reliable_bpm": None if not valid_bpms else float(np.median(valid_bpms)),
+        },
+        "note": "Local pulse may lag abrupt tempo changes because it summarizes a trailing context window; unreliable windows are null.",
+    }
+
+
 def chroma_from_mag(f, mag, octave_center=SENSORY_CHROMA_OCTAVE_CENTER, octave_width=SENSORY_CHROMA_OCTAVE_WIDTH):
     # Smooth STFT-to-chroma projection. Hard-assigning each FFT bin to one pitch
     # class lets harmonics dominate pitch-class evidence; a smooth filterbank is
@@ -564,6 +926,146 @@ def agg_to_1hz(values, times, duration_s):
         else:
             out[i] = float(out[i-1] if i > 0 else float(values[0] if len(values) else 0.0))
     return out.tolist()
+
+
+def _db(value, floor_db=-120.0):
+    if value <= 1e-12:
+        return float(floor_db)
+    return float(max(floor_db, 20.0 * math.log10(float(value))))
+
+
+def time_domain_dynamics_1hz(y, sr, duration_s):
+    """Return file-level amplitude proxies, not calibrated perceptual loudness."""
+    n = int(math.ceil(duration_s))
+    rms_dbfs, peak_dbfs, crest_db = [], [], []
+    for i in range(n):
+        a = int(i * sr)
+        b = min(len(y), int((i + 1) * sr))
+        segment = np.asarray(y[a:b], dtype=float)
+        if segment.size == 0:
+            segment = np.zeros(1, dtype=float)
+        rms = float(np.sqrt(np.mean(segment ** 2) + 1e-20))
+        peak = float(np.max(np.abs(segment))) if segment.size else 0.0
+        rms_dbfs.append(_db(rms))
+        peak_dbfs.append(_db(peak))
+        crest_db.append(float(max(0.0, _db(peak) - _db(rms))))
+
+    finite_rms = np.asarray(rms_dbfs, dtype=float)
+    span = float(np.percentile(finite_rms, 95) - np.percentile(finite_rms, 10)) if finite_rms.size else 0.0
+    return {
+        "method": "1s time-domain RMS/peak; dBFS proxy, not LUFS",
+        "time_series_1hz": {
+            "t_s": list(range(n)),
+            "rms_dbfs": rms_dbfs,
+            "peak_dbfs": peak_dbfs,
+            "crest_factor_db": crest_db,
+        },
+        "summary": {"rms_span_p95_minus_p10_db": span},
+    }
+
+
+def spatial_1hz(y_channels, sr, duration_s):
+    """Stereo-only mid/side and correlation cues. Mono returns unavailable."""
+    if y_channels.ndim != 2 or y_channels.shape[1] < 2:
+        return {"available": False, "reason": "Source is mono; stereo spatial cues omitted."}
+
+    left = np.asarray(y_channels[:, 0], dtype=float)
+    right = np.asarray(y_channels[:, 1], dtype=float)
+    n = int(math.ceil(duration_s))
+    balance_db, correlation, width = [], [], []
+    for i in range(n):
+        a = int(i * sr)
+        b = min(len(left), int((i + 1) * sr))
+        l = left[a:b]
+        r = right[a:b]
+        if l.size == 0 or r.size == 0:
+            balance_db.append(0.0); correlation.append(None); width.append(0.0); continue
+        lrms = float(np.sqrt(np.mean(l ** 2) + 1e-20))
+        rrms = float(np.sqrt(np.mean(r ** 2) + 1e-20))
+        balance_db.append(float(np.clip(20.0 * math.log10((rrms + 1e-12) / (lrms + 1e-12)), -60.0, 60.0)))
+        if float(np.std(l)) <= 1e-10 or float(np.std(r)) <= 1e-10:
+            correlation.append(None)
+        else:
+            correlation.append(float(np.clip(np.corrcoef(l, r)[0, 1], -1.0, 1.0)))
+        mid = 0.5 * (l + r)
+        side = 0.5 * (l - r)
+        mrms = float(np.sqrt(np.mean(mid ** 2) + 1e-20))
+        srms = float(np.sqrt(np.mean(side ** 2) + 1e-20))
+        width.append(float(np.clip(srms / (mrms + srms + 1e-12), 0.0, 1.0)))
+
+    valid_corr = [x for x in correlation if x is not None]
+    return {
+        "available": True,
+        "method": "first two channels; 1s balance/correlation and mid-side width proxy",
+        "time_series_1hz": {
+            "t_s": list(range(n)),
+            "balance_db_right_minus_left": balance_db,
+            "correlation": correlation,
+            "width_side_fraction": width,
+        },
+        "summary": {
+            "mean_correlation": None if not valid_corr else float(np.mean(valid_corr)),
+            "mean_width_side_fraction": float(np.mean(width)) if width else 0.0,
+            "mean_balance_db_right_minus_left": float(np.mean(balance_db)) if balance_db else 0.0,
+        },
+    }
+
+
+def chroma_change_1hz(chroma, t_frames, duration_s):
+    bins = chroma_bins(chroma, t_frames, duration_s, bin_s=1)
+    out = []
+    previous = None
+    for item in bins:
+        current = np.asarray(item["chroma"], dtype=float)
+        if previous is None or np.linalg.norm(current) <= 1e-12 or np.linalg.norm(previous) <= 1e-12:
+            change = 0.0
+        else:
+            cosine = float(np.dot(current, previous) / (np.linalg.norm(current) * np.linalg.norm(previous) + 1e-12))
+            change = float(np.clip(1.0 - cosine, 0.0, 2.0))
+        out.append(change)
+        previous = current
+    return out
+
+
+def structural_novelty_1hz(series_columns, harmonic_change):
+    """Unlabeled change score from robustly scaled sensory features."""
+    columns = [np.asarray(x, dtype=float) for x in series_columns]
+    n = min([len(x) for x in columns] + [len(harmonic_change)]) if columns else len(harmonic_change)
+    if n <= 0:
+        return [], []
+    matrix = np.column_stack([x[:n] for x in columns] + [np.asarray(harmonic_change[:n], dtype=float)])
+    z = np.zeros_like(matrix, dtype=float)
+    for j in range(matrix.shape[1]):
+        col = matrix[:, j]
+        med = float(np.median(col))
+        q25, q75 = np.percentile(col, [25, 75])
+        scale = float(q75 - q25)
+        if scale <= 1e-12:
+            scale = float(np.std(col))
+        z[:, j] = (col - med) / (scale + 1e-12) if scale > 1e-12 else 0.0
+    if n >= 3:
+        z = ndimage.uniform_filter1d(z, size=3, axis=0, mode="nearest")
+    novelty = np.zeros(n, dtype=float)
+    if n > 1:
+        novelty[1:] = np.linalg.norm(np.diff(z, axis=0), axis=1)
+    p95 = float(np.percentile(novelty, 95)) if novelty.size else 0.0
+    if p95 > 1e-12:
+        novelty = np.clip(novelty / p95, 0.0, 2.0)
+
+    distance = 8
+    prominence = max(0.15, float(np.percentile(novelty, 65)) if novelty.size else 0.15)
+    peaks, props = signal.find_peaks(novelty, distance=distance, prominence=prominence)
+    candidates = []
+    prominences = props.get("prominences", np.zeros(len(peaks)))
+    ranked = sorted(zip(peaks, prominences), key=lambda x: novelty[x[0]], reverse=True)[:12]
+    for idx, prom in sorted(ranked, key=lambda x: x[0]):
+        candidates.append({
+            "t_s": float(idx),
+            "kind": "structural_change_candidate",
+            "strength": float(round(float(novelty[idx]), 6)),
+            "prominence": float(round(float(prom), 6)),
+        })
+    return novelty.tolist(), candidates
 
 def peak_events(t_frames, values, kind, min_gap_s=12.0, top_k=12):
     vals = np.array(values, dtype=float)
@@ -701,9 +1203,11 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     os.makedirs(out_dir, exist_ok=True)
     output_base = output_base_name(audio_path, title, artist, slug)
 
-    # Convert/repair as needed, then load + resample.
-    y, sr = load_audio_with_fallback(audio_path)
-    y, sr = resample_to_22050(y, sr)
+    # Convert/repair as needed, preserving channels for optional spatial cues,
+    # then downmix to mono for the canonical analysis path.
+    y_channels, sr = load_audio_channels_with_fallback(audio_path)
+    y_channels, sr = resample_channels_to_22050(y_channels, sr)
+    y = np.mean(y_channels, axis=1).astype(np.float32)
     duration_s = float(len(y) / sr)
     frame_dt_s = float(HOP / sr)
 
@@ -713,6 +1217,9 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     # Frame features
     rms_f = frame_rms_from_mag(mag)
     cent_f = spectral_centroid(f, mag)
+    flatness_f = spectral_flatness(mag)
+    rolloff_f = spectral_rolloff(f, mag)
+    band_ratio_f = spectral_band_ratios(f, mag)
     flux_f = spectral_flux(mag)
     onset_env = onset_envelope_from_flux(flux_f)
 
@@ -720,6 +1227,12 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     # above remains unchanged for events, 1Hz onset strength, and interpretation.
     frame_rate = sr / HOP
     rhythm = analyze_rhythm(mag, t_frames, frame_rate)
+    local_pulse = local_pulse_1hz(mag, t_frames, frame_rate, duration_s)
+
+    # Salient periodic pitch contour. This remains explicitly separate from
+    # melody/instrument claims and is nullable when the spectrum is ambiguous.
+    pitch_frames, pitch_confidence_frames = salient_pitch_frames(f, mag, rms_f)
+    melodic_contour = salient_pitch_1hz(pitch_frames, pitch_confidence_frames, t_frames, duration_s)
 
     # Harmony: sensory chroma remains middle/upper weighted for the listener.
     chroma = chroma_from_mag(
@@ -731,6 +1244,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     chroma_mean = np.mean(chroma, axis=1)
     chroma_mean = normalize_chroma(chroma_mean)
     chroma_bins_2s = chroma_bins(chroma, t_frames, duration_s, bin_s=CHROMA_BIN_S)
+    harmonic_change = chroma_change_1hz(chroma, t_frames, duration_s)
 
     # Global key estimation uses a separate lower/mid-weighted chroma path.
     # This keeps the sensory representation unchanged while reducing cases where
@@ -752,15 +1266,36 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     # 1Hz aggregation
     energy_1hz = agg_to_1hz(rms_f, t_frames, duration_s)
     bright_1hz = agg_to_1hz(cent_f, t_frames, duration_s)
+    flatness_1hz = agg_to_1hz(flatness_f, t_frames, duration_s)
+    rolloff_1hz = agg_to_1hz(rolloff_f, t_frames, duration_s)
+    band_ratio_1hz = {name: agg_to_1hz(values, t_frames, duration_s) for name, values in band_ratio_f.items()}
     flux_1hz = agg_to_1hz(flux_f, t_frames, duration_s)
     onset_1hz = agg_to_1hz(onset_env, t_frames, duration_s)
+    dynamics = time_domain_dynamics_1hz(y, sr, duration_s)
+    spatial = spatial_1hz(y_channels, sr, duration_s)
 
     t_s = list(range(len(energy_1hz)))
+
+    novelty_1hz, structural_candidates = structural_novelty_1hz(
+        [
+            np.log1p(np.asarray(energy_1hz, dtype=float) * 1000.0),
+            np.log1p(np.asarray(bright_1hz, dtype=float)),
+            np.asarray(flatness_1hz, dtype=float),
+            np.log1p(np.asarray(rolloff_1hz, dtype=float)),
+            np.asarray(band_ratio_1hz["low_20_250"], dtype=float),
+            np.asarray(band_ratio_1hz["high_4000_8000"], dtype=float),
+            np.log1p(np.asarray(flux_1hz, dtype=float)),
+            np.asarray(onset_1hz, dtype=float),
+        ],
+        harmonic_change,
+    )
 
     # Events
     events = []
     events += peak_events(t_frames, onset_env, "onset_peak", min_gap_s=12.0, top_k=12)
     events += peak_events(t_frames, flux_f, "flux_peak", min_gap_s=12.0, top_k=12)
+    events += structural_candidates
+    events.sort(key=lambda e: e["t_s"])
 
     # Adaptive thresholds from this track's data
     energy_thresh, bright_thresh = compute_adaptive_thresholds(energy_1hz, bright_1hz)
@@ -827,6 +1362,85 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
     sc_path = os.path.join(out_dir, f"{output_base}_spectral_centroid.png")
     plt.savefig(sc_path, dpi=200); plt.close()
 
+    # 5) Spectral texture (flatness + rolloff)
+    fig, ax1 = plt.subplots(figsize=(12, 3))
+    ax1.plot(t_s, flatness_1hz)
+    ax1.set_xlabel("Time (s)")
+    ax1.set_ylabel("Flatness (0–1)")
+    ax2 = ax1.twinx()
+    ax2.plot(t_s, rolloff_1hz)
+    ax2.set_ylabel("85% rolloff (Hz)")
+    plt.title("Spectral Texture — 1Hz")
+    fig.tight_layout()
+    texture_path = os.path.join(out_dir, f"{output_base}_spectral_texture.png")
+    plt.savefig(texture_path, dpi=200); plt.close(fig)
+
+    # 6) Broad spectral-band energy ratios
+    plt.figure(figsize=(12, 4))
+    for name, values in band_ratio_1hz.items():
+        plt.plot(t_s, values, label=name)
+    plt.title("Broad Spectral-Band Energy Ratios — 1Hz")
+    plt.xlabel("Time (s)")
+    plt.ylabel("Fraction of spectral power")
+    plt.legend(loc="upper right", fontsize=8)
+    plt.tight_layout()
+    bands_path = os.path.join(out_dir, f"{output_base}_band_energy.png")
+    plt.savefig(bands_path, dpi=200); plt.close()
+
+    # 7) Structural novelty (unlabeled change score)
+    plt.figure(figsize=(12, 3))
+    plt.plot(t_s[:len(novelty_1hz)], novelty_1hz)
+    for event in structural_candidates:
+        plt.axvline(event["t_s"], alpha=0.2)
+    plt.title("Structural Novelty — unlabeled change score")
+    plt.xlabel("Time (s)")
+    plt.ylabel("Novelty (track-relative)")
+    plt.tight_layout()
+    novelty_path = os.path.join(out_dir, f"{output_base}_structural_novelty.png")
+    plt.savefig(novelty_path, dpi=200); plt.close()
+
+    # 8) Stereo width when available
+    stereo_path = None
+    if spatial.get("available"):
+        sp = spatial["time_series_1hz"]
+        plt.figure(figsize=(12, 3))
+        plt.plot(sp["t_s"], sp["width_side_fraction"])
+        plt.title("Stereo Width Proxy — side / (mid + side)")
+        plt.xlabel("Time (s)")
+        plt.ylabel("Width fraction")
+        plt.tight_layout()
+        stereo_path = os.path.join(out_dir, f"{output_base}_stereo_width.png")
+        plt.savefig(stereo_path, dpi=200); plt.close()
+
+    # 9) Salient pitch contour when available
+    pitch_path = None
+    if melodic_contour.get("available"):
+        mp = melodic_contour["time_series_1hz"]
+        plot_pitch = [np.nan if v is None else v for v in mp["salient_pitch_midi"]]
+        plt.figure(figsize=(12, 3))
+        plt.plot(mp["t_s"], plot_pitch)
+        plt.title("Salient Pitch Contour — confidence-gated proxy")
+        plt.xlabel("Time (s)")
+        plt.ylabel("MIDI pitch (proxy)")
+        plt.tight_layout()
+        pitch_path = os.path.join(out_dir, f"{output_base}_salient_pitch.png")
+        plt.savefig(pitch_path, dpi=200); plt.close()
+
+    # 10) Causal local pulse movement
+    pulse_path = None
+    lp = local_pulse.get("time_series_1hz", {})
+    if lp:
+        plot_tempo = [np.nan if v is None else v for v in lp.get("tempo_bpm", [])]
+        if any(np.isfinite(plot_tempo)):
+            plt.figure(figsize=(12, 3))
+            plt.plot(lp.get("t_s", []), plot_tempo)
+            plt.title("Local Pulse — trailing-window causal estimate")
+            plt.xlabel("Time (s)")
+            plt.ylabel("BPM")
+            plt.tight_layout()
+            pulse_path = os.path.join(out_dir, f"{output_base}_local_pulse.png")
+            plt.savefig(pulse_path, dpi=200); plt.close()
+
     # ---- JSON ----
     obj = {
         "meta": {
@@ -843,7 +1457,10 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
             "created_utc": datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "analysis_notes": (
                 "MME fallback pipeline: soundfile/scipy load+resample, scipy.signal.stft, "
-                "RMS/centroid/flux/onset proxy, native rhythm onset + FFT autocorr + DP beat tracking, "
+                "RMS/centroid/flatness/rolloff/band-energy/flux/onset proxies, "
+                "time-domain dynamics, optional stereo mid/side cues, structural novelty, "
+                "confidence-gated salient pitch contour, causal trailing-window local pulse, "
+                "native rhythm onset + FFT autocorr + DP beat tracking, "
                 "smooth STFT sensory chroma + separate lower/mid key-analysis chroma + key-profile correlation, "
                 "1Hz aggregation, events, 10s interpretive map."
             ),
@@ -854,17 +1471,32 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
             "t_s": t_s,
             "energy_rms": [float(x) for x in energy_1hz],
             "brightness_hz": [float(x) for x in bright_1hz],
+            "spectral_flatness": [float(x) for x in flatness_1hz],
+            "spectral_rolloff_85_hz": [float(x) for x in rolloff_1hz],
+            "harmonic_change": [float(x) for x in harmonic_change],
+            "structural_novelty": [float(x) for x in novelty_1hz],
             "spectral_flux": [float(x) for x in flux_1hz],
             "onset_strength": [float(x) for x in onset_1hz],
         },
+        "spectral_bands": {
+            "method": "STFT power ratio over broad fixed bands",
+            "bands_hz": {name: [lo, hi] for name, lo, hi in SPECTRAL_BANDS_HZ},
+            "time_series_1hz": {"t_s": t_s, **{name: [float(x) for x in vals] for name, vals in band_ratio_1hz.items()}},
+        },
+        "dynamics": dynamics,
+        "spatial": spatial,
         "rhythm": rhythm,
+        "local_pulse": local_pulse,
+        "melodic_contour": melodic_contour,
         "harmony": {
             "chroma_mean_12_C_to_B": [float(x) for x in chroma_mean],
             "chroma_bins_2s_C_to_B": chroma_bins_2s,
             "chroma_method": "smooth STFT chroma filterbank",
+            "harmonic_change_method": "1s cosine distance between successive normalized chroma bins",
         },
         "structure": {
             "events": events,
+            "novelty_method": "robustly scaled first-difference norm across energy/brightness/texture/band/onset/flux/chroma-change cues",
         },
         "interpretive_map": interpretive,
     }
@@ -879,6 +1511,12 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         "mel": ms_path,
         "rms": rms_path,
         "centroid": sc_path,
+        "texture": texture_path,
+        "bands": bands_path,
+        "novelty": novelty_path,
+        "stereo": stereo_path,
+        "salient_pitch": pitch_path,
+        "local_pulse": pulse_path,
     }
 
 if __name__ == "__main__":

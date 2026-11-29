@@ -111,6 +111,38 @@ These are descriptive summaries of measured features, not musical-section labels
 
 Earlier versions attempted heuristic phases such as intro, build, climax, and outro. Those were removed because energy-contour segmentation could produce labels that contradicted both the underlying measurements and the actual musical form.
 
+### Experimental texture, dynamics, space, and structural-change cues
+
+The experimental 1.1 branch adds several dependency-light channels without
+claiming source identification:
+
+- **spectral flatness**: a tonal-to-noise-like texture proxy;
+- **85% spectral rolloff**: a frequency below which most measured spectral power lies;
+- **broad spectral-band energy ratios**: low, low-mid, high-mid, and high power fractions;
+- **time-domain RMS/peak dBFS proxies and crest factor**: file-level dynamics cues,
+  explicitly not calibrated LUFS;
+- **stereo balance, left/right correlation, and mid/side width proxy** when the
+  source contains at least two channels;
+- **harmonic-change strength**: cosine distance between successive one-second
+  normalized chroma summaries;
+- **structural novelty**: an unlabeled track-relative change score computed from
+  robustly scaled changes across several sensory channels.
+
+Structural-novelty peaks are deliberately emitted as `structural_change_candidate`
+events rather than section labels. A strong candidate means several measurable
+properties changed together near that time. It does not establish what musical
+cause produced the change.
+
+
+### Experimental 1.2 contour and local-pulse cues
+
+The Sage 1.2 experimental branch adds two deliberately conservative channels:
+
+- **salient periodic-pitch contour**: a harmonic-salience estimate over ordinary musical fundamentals. It is confidence-gated and nullable. It is useful for perceiving upward/downward motion and returns, but it is not an exact note transcript and does not identify which source produced the pitch;
+- **causal local pulse**: a one-second series derived from a trailing rhythm window. Each estimate uses only audio at or before that moment, so sequential listening does not gain future tempo knowledge. The estimate is withheld until enough context exists and remains null when confidence is below the gate.
+
+These channels follow the same design rule as the rest of MME: expose a useful measurement only when the representation can support the claim.
+
 ## What sequential delivery exposes
 
 During a normal sequential listen, `mme_next.py` reveals only local information relevant to the current slice:
@@ -134,12 +166,19 @@ The sequential JSON is also emitted compactly rather than pretty-printed. These 
 
 ## Supporting graphs
 
-MME generates four whole-track graphs:
+Upstream MME 1.0 generates four core whole-track graphs:
 
 - waveform
 - mel spectrogram
 - RMS energy
 - spectral centroid
+
+The experimental branch additionally generates:
+
+- spectral texture (flatness + rolloff)
+- broad spectral-band energy ratios
+- structural novelty
+- stereo width when stereo input is available
 
 They are intentionally withheld until the sequential listen finishes.
 

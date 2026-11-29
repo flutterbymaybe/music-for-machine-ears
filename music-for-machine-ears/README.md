@@ -36,9 +36,17 @@ The checker is advisory and fail-open: lack of internet access, a timeout, or an
 
 ## Generated files
 
-MME gives each song one canonical filesystem-safe slug, stored as `meta.slug`, and uses it for the sensory object and all four graph filenames. An explicit `--slug` takes priority; otherwise MME uses normalized `title + artist` when a title is provided, then falls back to the audio filename stem.
+MME gives each song one canonical filesystem-safe slug, stored as `meta.slug`, and uses it for the sensory object and all generated graph filenames. An explicit `--slug` takes priority; otherwise MME uses normalized `title + artist` when a title is provided, then falls back to the audio filename stem.
 
 For example, `--title "Digital Bath" --artist "Deftones"` produces files beginning with `digital-bath-deftones_`.
+
+This experimental 1.2 branch also produces spectral-texture, broad-band-energy,
+structural-novelty, salient-pitch, local-pulse, and (for stereo sources) stereo-width
+graphs. It adds local dynamics, spectral texture/balance, stereo-space, harmonic
+change, unlabeled structural-change cues, a confidence-gated salient periodic-pitch
+contour, and a causal trailing-window local-pulse estimate. The pitch channel is not
+an exact melody transcript, and local pulse remains nullable when unreliable. See
+`MODIFICATIONS.md` for the exact delta from upstream MME 1.0.
 
 After sequential listening finishes, the summary exposes the absolute graph paths in `global.graphs`; the agent should open those listed files before its final response.
 
