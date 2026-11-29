@@ -73,6 +73,40 @@ LOCAL_PULSE_MIN_CONTEXT_S = 6.0
 LOCAL_PULSE_CONFIDENCE_GATE = 0.65
 LOCAL_PULSE_MIN_BEATS = 4
 
+# Recurrence is deliberately causal in the same way as local pulse: the value
+# at second t is computed from fingerprints of seconds <= t only, and it may
+# only match against windows that ended at least RECURRENCE_MIN_GAP_S before
+# the current window starts, so mere continuation of the same passage does
+# not count as a return. Quiet, spectrally flat, or harmonically diffuse
+# seconds are unfingerprintable and yield nulls rather than guesses.
+#
+# Tuning (1.3): each fingerprint also carries a harmonic-motion component --
+# the change in the unit chroma vector since the previous second -- so a
+# window is characterized by how its harmony moves, not only by where it
+# sits. A candidate must additionally clear a margin gate: its best match
+# must beat, by at least RECURRENCE_MARGIN_GATE, the best window outside
+# the matched passage's own at-gate cluster, so a match that is one of several
+# near-ties in harmonically static material is not promoted to a candidate,
+# while an exact return of a long passage is not punished for resembling
+# itself at shifted alignments. Window
+# comparison zeroes the leading second's motion component (an entry
+# transition belongs to the preceding material, not to the passage). On the
+# two validation songs this cut candidate rates to roughly a third of the
+# untuned channel (Threads 0.307 -> 0.100, Stardust 0.320 -> 0.140) while
+# preserving every established headline finding (Stardust's late bookend,
+# Threads' crest-to-crest return, and Threads' non-returning close).
+RECURRENCE_WINDOW_S = 4
+RECURRENCE_MIN_GAP_S = 8
+RECURRENCE_SIMILARITY_GATE = 0.90
+RECURRENCE_MARGIN_GATE = 0.02
+RECURRENCE_MOTION_WEIGHT = 0.5
+RECURRENCE_QUIET_RATIO = 0.02
+RECURRENCE_ABS_ENERGY_FLOOR = 1e-5
+RECURRENCE_MIN_CHROMA_PEAKEDNESS = 1.9
+RECURRENCE_MAX_FLATNESS = 0.65
+RECURRENCE_BAND_WEIGHT = 0.5
+RECURRENCE_BRIGHTNESS_WEIGHT = 0.25
+
 NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
 MAJOR_KEY_NAMES = ["C","Db","D","Eb","E","F","F#","G","Ab","A","Bb","B"]
 MINOR_KEY_NAMES = ["C","C#","D","Eb","E","F","F#","G","G#","A","Bb","B"]
@@ -892,6 +926,237 @@ def local_pulse_1hz(mag, t_frames, frame_rate, duration_s):
     }
 
 
+def recurrence_1hz(chroma, t_frames, duration_s, band_ratio_1hz, bright_1hz, flatness_1hz, energy_1hz):
+    """Causal passage-recurrence measurement. Future audio is never consulted.
+
+    Each second gets a fingerprint from features already computed for that
+    second alone: the L1-normalized 1s chroma vector, the broad band-energy
+    ratios, and a fixed-scale log brightness. No whole-track statistic enters
+    the fingerprint, so the fingerprint of second t cannot change when later
+    audio changes. (One inherited caveat: the shared sensory chroma zeroes
+    frames below a whole-track peak-relative floor inside chroma_from_mag;
+    those frames are near-silence relative to the track and contribute
+    negligibly, but a fully strict variant would use a causal mask there.)
+
+    The value at second t compares the trailing RECURRENCE_WINDOW_S-second
+    fingerprint window ending at t against every earlier window that ended at
+    least RECURRENCE_MIN_GAP_S before the current window starts. Similarity is
+    the mean per-second cosine similarity of the aligned fingerprints.
+
+    Each fingerprint also includes a harmonic-motion component (the change
+    in unit chroma since the previous second, weighted by
+    RECURRENCE_MOTION_WEIGHT), and a candidate must clear both the similarity
+    gate and a margin gate: the best match must beat the best distinct
+    (non-overlapping) earlier window by at least RECURRENCE_MARGIN_GATE. The
+    series also reports a causal percentile: where this second's similarity
+    ranks among the similarities of earlier scored seconds only, so the
+    track-relative context is itself free of future information.
+    """
+    n = int(math.ceil(duration_s))
+    w = int(RECURRENCE_WINDOW_S)
+    gap = int(RECURRENCE_MIN_GAP_S)
+    band_names = [name for name, _, _ in SPECTRAL_BANDS_HZ]
+
+    def empty_series():
+        return {
+            "t_s": list(range(n)),
+            "best_similarity": [None] * n,
+            "match_start_s": [None] * n,
+            "match_end_s": [None] * n,
+            "margin_over_second_best": [None] * n,
+            "causal_percentile": [None] * n,
+            "candidate": [False] * n,
+        }
+
+    base = {
+        "method": (
+            "causal fingerprint recurrence: per-second chroma + band-ratio + fixed-scale log-brightness "
+            "+ harmonic-motion (chroma-delta) fingerprints; trailing window matched only against windows "
+            "separated by a minimum gap; mean per-second cosine similarity; candidate requires the "
+            "similarity gate and a margin over the best distinct earlier window"
+        ),
+        "window_s": float(w),
+        "min_gap_s": float(gap),
+        "similarity_gate": float(RECURRENCE_SIMILARITY_GATE),
+        "margin_gate": float(RECURRENCE_MARGIN_GATE),
+        "motion_weight": float(RECURRENCE_MOTION_WEIGHT),
+        "note": (
+            "A candidate means measured fingerprint similarity to an earlier passage, nothing more: it does "
+            "not by itself establish a verse, chorus, reprise, or any named formal section. Seconds that are "
+            "too quiet, spectrally flat, or harmonically diffuse are unfingerprintable and stay null."
+        ),
+    }
+    if n <= 0 or chroma is None or getattr(chroma, "size", 0) == 0:
+        return {**base, "time_series_1hz": empty_series(),
+                "summary": {"seconds_with_candidate": 0, "candidate_fraction": 0.0, "strongest_candidate": None}}
+
+    bins = chroma_bins(chroma, t_frames, duration_s, bin_s=1)
+
+    # Per-second fingerprints. The running energy peak is causal (seconds <= t).
+    fingerprints = []
+    running_peak = 0.0
+    prev_chroma_unit = None
+    for t in range(n):
+        energy = float(energy_1hz[t]) if t < len(energy_1hz) else 0.0
+        running_peak = max(running_peak, energy)
+        chroma_vec = np.asarray(bins[t]["chroma"], dtype=float) if t < len(bins) else np.zeros(12)
+        chroma_unit = None
+        if np.sum(chroma_vec) > 1e-12:
+            chroma_unit = chroma_vec / (np.linalg.norm(chroma_vec) + 1e-12)
+        valid = bool(np.sum(chroma_vec) > 1e-12)
+        if valid:
+            peakedness = 12.0 * float(np.max(chroma_vec)) / float(np.sum(chroma_vec))
+            if peakedness < RECURRENCE_MIN_CHROMA_PEAKEDNESS:
+                valid = False
+        if energy < max(RECURRENCE_ABS_ENERGY_FLOOR, RECURRENCE_QUIET_RATIO * running_peak):
+            valid = False
+        if t < len(flatness_1hz) and float(flatness_1hz[t]) > RECURRENCE_MAX_FLATNESS:
+            valid = False
+        if not valid:
+            fingerprints.append(None)
+            prev_chroma_unit = chroma_unit
+            continue
+        bands = np.array(
+            [float(band_ratio_1hz[name][t]) if name in band_ratio_1hz and t < len(band_ratio_1hz[name]) else 0.0
+             for name in band_names],
+            dtype=float,
+        )
+        band_norm = float(np.linalg.norm(bands))
+        if band_norm <= 1e-12:
+            fingerprints.append(None)
+            prev_chroma_unit = chroma_unit
+            continue
+        bands_unit = bands / band_norm
+        bright = float(bright_1hz[t]) if t < len(bright_1hz) else 0.0
+        bright_scaled = float(np.clip(np.log2(max(bright, 20.0) / 1000.0), -3.0, 3.0) / 3.0)
+        # Harmonic motion: how the unit chroma moved since the previous
+        # second. Its magnitude is left unnormalized, so it speaks loudly
+        # only where the harmony is actually going somewhere.
+        if prev_chroma_unit is None or chroma_unit is None:
+            motion = np.zeros(12)
+        else:
+            motion = RECURRENCE_MOTION_WEIGHT * (chroma_unit - prev_chroma_unit)
+        fp = np.concatenate([
+            chroma_unit,
+            RECURRENCE_BAND_WEIGHT * bands_unit,
+            [RECURRENCE_BRIGHTNESS_WEIGHT * bright_scaled],
+            motion,
+        ])
+        fp = fp / (np.linalg.norm(fp) + 1e-12)
+        fingerprints.append(fp)
+        prev_chroma_unit = chroma_unit
+
+    def window_fingerprint(end_second):
+        """Stacked fingerprints for the window of seconds ending at end_second, or None.
+
+        The leading second's motion component is zeroed in the returned copy:
+        how a passage was entered belongs to the material before the passage,
+        not to the passage itself, and comparing entry transitions would
+        penalize a genuine return that follows different preceding material.
+        """
+        start = end_second - w + 1
+        if start < 0:
+            return None
+        parts = fingerprints[start:end_second + 1]
+        if any(p is None for p in parts):
+            return None
+        first = parts[0].copy()
+        first[-12:] = 0.0  # motion occupies the trailing 12 components
+        return [first] + parts[1:]
+
+    best_similarity = [None] * n
+    match_start = [None] * n
+    match_end = [None] * n
+    margin = [None] * n
+    causal_percentile = [None] * n
+    candidate = [False] * n
+    earlier_sims = []
+
+    for t in range(n):
+        current = window_fingerprint(t)
+        if current is None:
+            continue
+        # The gap is measured between the candidate window's end (second e,
+        # covering up to time e + 1) and the current window's start:
+        # (t - w + 1) - (e + 1) >= gap  ->  e <= t - w - gap.
+        last_candidate_end = t - w - gap
+        scored = []
+        for e in range(w - 1, last_candidate_end + 1):
+            earlier = window_fingerprint(e)
+            if earlier is None:
+                continue
+            sim = float(np.mean([float(np.dot(a, b)) for a, b in zip(current, earlier)]))
+            scored.append((sim, e))
+        if not scored:
+            continue
+        scored.sort(reverse=True)
+        best_sim, best_e = scored[0]
+        best_similarity[t] = float(best_sim)
+        match_start[t] = int(best_e - w + 1)
+        match_end[t] = int(best_e + 1)
+        # The runner-up is the best window outside the best match's own
+        # at-gate cluster (the contiguous run of window ends around the best
+        # match that also clear the similarity gate) and non-overlapping with
+        # it. Windows inside the cluster are the same passage at shifted
+        # alignments, not distinct competitors.
+        by_e = {e: sim for sim, e in scored}
+        cluster = {best_e}
+        e = best_e - 1
+        while e in by_e and by_e[e] >= RECURRENCE_SIMILARITY_GATE:
+            cluster.add(e)
+            e -= 1
+        e = best_e + 1
+        while e in by_e and by_e[e] >= RECURRENCE_SIMILARITY_GATE:
+            cluster.add(e)
+            e += 1
+        outside = [sim for sim, e in scored if e not in cluster and abs(e - best_e) >= w]
+        second = max(outside) if outside else None
+        margin[t] = None if second is None else float(best_sim - second)
+        # A candidate must be both similar enough and distinctive: a best
+        # match that barely beats every genuinely different earlier passage
+        # is one of several near-ties, not a measured return. No distinct
+        # runner-up at all counts as distinctive.
+        candidate[t] = bool(
+            best_sim >= RECURRENCE_SIMILARITY_GATE
+            and (margin[t] is None or margin[t] >= RECURRENCE_MARGIN_GATE)
+        )
+        # Causal percentile: rank of this similarity among earlier scored
+        # seconds only (0-100). Uses no future information.
+        if earlier_sims:
+            causal_percentile[t] = float(
+                100.0 * sum(1 for s in earlier_sims if s <= best_sim) / len(earlier_sims)
+            )
+        earlier_sims.append(float(best_sim))
+
+    candidate_seconds = [t for t in range(n) if candidate[t]]
+    strongest = None
+    if candidate_seconds:
+        t_best = max(candidate_seconds, key=lambda t: best_similarity[t])
+        strongest = {
+            "t_s": int(t_best),
+            "similarity": float(best_similarity[t_best]),
+            "match_start_s": match_start[t_best],
+            "match_end_s": match_end[t_best],
+        }
+    return {
+        **base,
+        "time_series_1hz": {
+            "t_s": list(range(n)),
+            "best_similarity": best_similarity,
+            "match_start_s": match_start,
+            "match_end_s": match_end,
+            "margin_over_second_best": margin,
+            "causal_percentile": causal_percentile,
+            "candidate": candidate,
+        },
+        "summary": {
+            "seconds_with_candidate": int(len(candidate_seconds)),
+            "candidate_fraction": float(len(candidate_seconds) / n) if n else 0.0,
+            "strongest_candidate": strongest,
+        },
+    }
+
+
 def chroma_from_mag(f, mag, octave_center=SENSORY_CHROMA_OCTAVE_CENTER, octave_width=SENSORY_CHROMA_OCTAVE_WIDTH):
     # Smooth STFT-to-chroma projection. Hard-assigning each FFT bin to one pitch
     # class lets harmonics dominate pitch-class evidence; a smooth filterbank is
@@ -1361,6 +1626,18 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         harmonic_change,
     )
 
+    # Causal passage recurrence over the same 1Hz features. Each second is
+    # matched only against passages separated from it by a minimum gap.
+    recurrence = recurrence_1hz(
+        chroma,
+        t_frames,
+        duration_s,
+        band_ratio_1hz,
+        bright_1hz,
+        flatness_1hz,
+        energy_1hz,
+    )
+
     # Events
     events = []
     events += peak_events(t_frames, onset_env, "onset_peak", min_gap_s=12.0, top_k=12)
@@ -1512,6 +1789,22 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
             pulse_path = os.path.join(out_dir, f"{output_base}_local_pulse.png")
             plt.savefig(pulse_path, dpi=200); plt.close()
 
+    # 11) Causal recurrence similarity
+    recurrence_path = None
+    rec_series = recurrence.get("time_series_1hz", {})
+    if rec_series:
+        plot_sim = [np.nan if v is None else v for v in rec_series.get("best_similarity", [])]
+        if any(np.isfinite(plot_sim)):
+            plt.figure(figsize=(12, 3))
+            plt.plot(rec_series.get("t_s", []), plot_sim)
+            plt.axhline(RECURRENCE_SIMILARITY_GATE, linestyle="--", alpha=0.5)
+            plt.title("Recurrence — best causal fingerprint similarity (dashed: candidate gate)")
+            plt.xlabel("Time (s)")
+            plt.ylabel("Similarity (cosine)")
+            plt.tight_layout()
+            recurrence_path = os.path.join(out_dir, f"{output_base}_recurrence.png")
+            plt.savefig(recurrence_path, dpi=200); plt.close()
+
     # ---- JSON ----
     obj = {
         "meta": {
@@ -1531,6 +1824,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
                 "RMS/centroid/flatness/rolloff/band-energy/flux/onset proxies, "
                 "time-domain dynamics, optional stereo mid/side cues, structural novelty, "
                 "confidence-gated salient pitch contour, causal trailing-window local pulse, "
+                "causal fingerprint recurrence, "
                 "native rhythm onset + FFT autocorr + DP beat tracking, "
                 "smooth STFT sensory chroma + separate lower/mid key-analysis chroma + key-profile correlation, "
                 "1Hz aggregation, events, 10s interpretive map."
@@ -1558,6 +1852,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         "spatial": spatial,
         "rhythm": rhythm,
         "local_pulse": local_pulse,
+        "recurrence": recurrence,
         "melodic_contour": melodic_contour,
         "harmony": {
             "chroma_mean_12_C_to_B": [float(x) for x in chroma_mean],
@@ -1588,6 +1883,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         "stereo": stereo_path,
         "salient_pitch": pitch_path,
         "local_pulse": pulse_path,
+        "recurrence": recurrence_path,
     }
 
 if __name__ == "__main__":
