@@ -68,9 +68,40 @@ def make_slice(obj, index, seconds):
         for key, values in series.items()
         if isinstance(values, list)
     }
-    for key in ("energy_rms", "brightness_hz", "spectral_flux", "onset_strength"):
+    for key in (
+        "energy_rms",
+        "brightness_hz",
+        "spectral_flatness",
+        "spectral_rolloff_85_hz",
+        "harmonic_change",
+        "structural_novelty",
+        "spectral_flux",
+        "onset_strength",
+    ):
         if key in sliced_series:
             sliced_series[key] = [round_delivery_value(v) for v in sliced_series[key]]
+
+    def slice_local_series(container):
+        if not isinstance(container, dict):
+            return None
+        local = container.get("time_series_1hz")
+        if not isinstance(local, dict):
+            return None
+        local_times = local.get("t_s", [])
+        local_ids = [i for i, t in enumerate(local_times) if in_window(float(t), start, end, last)]
+        out = {}
+        for key, values in local.items():
+            if not isinstance(values, list):
+                continue
+            selected = [values[i] for i in local_ids if i < len(values)]
+            out[key] = [round_delivery_value(v) if isinstance(v, float) else v for v in selected]
+        return out
+
+    spectral_bands = slice_local_series(obj.get("spectral_bands", {}))
+    dynamics = slice_local_series(obj.get("dynamics", {}))
+    spatial = slice_local_series(obj.get("spatial", {})) if obj.get("spatial", {}).get("available") else None
+    melodic_contour = slice_local_series(obj.get("melodic_contour", {})) if obj.get("melodic_contour", {}).get("available") else None
+    local_pulse = slice_local_series(obj.get("local_pulse", {}))
 
     chroma = []
     for item in obj.get("harmony", {}).get("chroma_bins_2s_C_to_B", []):
@@ -106,6 +137,11 @@ def make_slice(obj, index, seconds):
         "duration_s": round(duration, 3),
         "sensory": {
             "time_series_1hz": sliced_series,
+            "spectral_bands": spectral_bands,
+            "dynamics": dynamics,
+            "spatial": spatial,
+            "melodic_contour": melodic_contour,
+            "local_pulse": local_pulse,
             "harmony": {"chroma_bins_2s_C_to_B": chroma},
             "structure": {"events": events},
             "rhythm": {
@@ -136,6 +172,12 @@ def graph_refs(obj, input_path):
         f"{slug}_mel_spectrogram.png",
         f"{slug}_rms_energy.png",
         f"{slug}_spectral_centroid.png",
+        f"{slug}_spectral_texture.png",
+        f"{slug}_band_energy.png",
+        f"{slug}_structural_novelty.png",
+        f"{slug}_stereo_width.png",
+        f"{slug}_salient_pitch.png",
+        f"{slug}_local_pulse.png",
     ]
     return [str((input_path.parent / name).resolve()) for name in names if (input_path.parent / name).exists()]
 
@@ -166,6 +208,29 @@ def make_summary(obj, input_path, journal_path):
                 "note": rhythm.get("note"),
             },
             "interpretive_map": obj.get("interpretive_map"),
+            "dynamics_summary": obj.get("dynamics", {}).get("summary"),
+            "spatial_summary": obj.get("spatial", {}).get("summary") if obj.get("spatial", {}).get("available") else None,
+            "melodic_contour": {
+                "method": obj.get("melodic_contour", {}).get("method"),
+                "summary": obj.get("melodic_contour", {}).get("summary"),
+                "note": obj.get("melodic_contour", {}).get("note"),
+            },
+            "local_pulse": {
+                "method": obj.get("local_pulse", {}).get("method"),
+                "summary": obj.get("local_pulse", {}).get("summary"),
+                "note": obj.get("local_pulse", {}).get("note"),
+            },
+            "spectral_bands": {
+                "method": obj.get("spectral_bands", {}).get("method"),
+                "bands_hz": obj.get("spectral_bands", {}).get("bands_hz"),
+            },
+            "structure": {
+                "novelty_method": obj.get("structure", {}).get("novelty_method"),
+                "structural_change_candidates": [
+                    e for e in obj.get("structure", {}).get("events", [])
+                    if e.get("kind") == "structural_change_candidate"
+                ],
+            },
             "graphs": graph_refs(obj, input_path),
         },
         "journal_path": str(journal_path),

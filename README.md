@@ -42,7 +42,11 @@ MME isn’t an attempt to recreate human hearing exactly. And honestly, it shoul
 
 MME turns a `.wav` file into a sensory representation a text-based AI can move through.
 
-It extracts a handful of musical signals directly from the audio: energy, brightness, spectral change, onset activity, rhythm, harmonic color, and salient moments over time.
+> **Experimental branch note:** this copy is modified from MME 1.0. The added
+> channels are documented in `music-for-machine-ears/MODIFICATIONS.md`. The
+> original project and license are preserved.
+
+It extracts a handful of musical signals directly from the audio: energy, brightness, spectral change, onset activity, rhythm, harmonic color, salient periodic-pitch contour, causal local-pulse movement, stereo-space cues when available, and salient moments over time.
 
 These aren’t labels telling the AI what the song is supposed to feel like. MME doesn’t hand it *sad*, *dreamy*, *aggressive*, or *uplifting* and call that listening.
 
@@ -68,7 +72,7 @@ That leaves the AI with something useful: a listening journal made from impressi
 
 MME doesn’t claim an AI hears exactly the way a human does. And it doesn’t capture everything that makes music music.
 
-Lyrics aren’t represented yet. Neither are exact melody, instrument identity, vocal character, chord voicings, or every production detail a human ear might notice.
+Lyrics aren’t represented yet. Neither are exact melody transcription, instrument identity, vocal character, chord voicings, or every production detail a human ear might notice. This branch can expose a confidence-gated salient periodic-pitch contour, but it does not identify whether that pitch belongs to melody, bass, voice, or another source.
 
 What MME does try to do is stay grounded in the audio it actually has.
 
@@ -104,15 +108,21 @@ Generate an MME sensory object:
 python3 music-for-machine-ears/scripts/generate-mme.py --audio "my-song.wav" --out_dir "./out"
 ```
 
-With no title or explicit slug, this creates:
+With no title or explicit slug, this experimental branch creates:
 
 - `my-song_sensory_object.json`
 - `my-song_waveform.png`
 - `my-song_mel_spectrogram.png`
 - `my-song_rms_energy.png`
 - `my-song_spectral_centroid.png`
+- `my-song_spectral_texture.png`
+- `my-song_band_energy.png`
+- `my-song_structural_novelty.png`
+- `my-song_stereo_width.png` when stereo input is available
+- `my-song_salient_pitch.png` when reliable pitch contour is available
+- `my-song_local_pulse.png` when reliable local pulse estimates are available
 
-`--title`, `--artist`, and `--slug` are optional. MME stores one canonical filename slug as `meta.slug` and uses it for the sensory object and all four graphs: an explicit `--slug` wins, otherwise `title + artist` is used when a title is provided, then the audio filename stem is the fallback.
+`--title`, `--artist`, and `--slug` are optional. MME stores one canonical filename slug as `meta.slug` and uses it for the sensory object and all generated graphs: an explicit `--slug` wins, otherwise `title + artist` is used when a title is provided, then the audio filename stem is the fallback.
 
 ### Let the AI listen
 
