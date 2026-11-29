@@ -538,6 +538,67 @@ def _beat_onset_maxima(onset_env, beat_frames, radius=2):
     return values
 
 
+def _periodicity_at_lag(onset_env, lag_frames):
+    """Autocorrelation peak prominence at one specified lag (0 if not a peak)."""
+    x = np.asarray(onset_env, dtype=float)
+    lag = int(round(lag_frames))
+    if x.size < 3 or lag < 1 or lag >= x.size - 1 or float(np.std(x)) <= 1e-12:
+        return 0.0
+    x = x - np.mean(x)
+    ac = signal.correlate(x, x, mode="full", method="fft")[x.size - 1:]
+    if ac.size < 3 or float(ac[0]) <= 1e-12:
+        return 0.0
+    ac = ac / float(ac[0])
+    wlen = max(3, int(round(2.0 * lag)))
+    if wlen % 2 == 0:
+        wlen += 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        prominence = signal.peak_prominences(ac, [lag], wlen=wlen)[0]
+    return float(np.clip(prominence[0] if prominence.size else 0.0, 0.0, 1.0))
+
+
+def _octave_fold_candidate(segment, frame_rate, period, min_beats):
+    """Test whether `period` is counting subdivisions of a beat twice as slow.
+
+    Causal and local: uses only the already-prepared trailing segment. The
+    slower interpretation is adopted only when the onsets falling midway
+    between the slower beats are distinctly weaker than the onsets on those
+    beats (subdivision figuration under a tactus). When the midway onsets are
+    as strong as the beats themselves, the faster tempo is real and stands.
+    Returns (beat_frames, bpm, confidence) for the slower reading, or None.
+    """
+    if period is None or period <= 1.0:
+        return None
+    fast_bpm = 60.0 * frame_rate / period
+    if fast_bpm < 80.0:  # folding would leave the supported tempo range
+        return None
+    slow_period = 2.0 * period
+    slow_beats, _ = track_beats_dp(segment, slow_period)
+    if len(slow_beats) < min_beats:
+        return None
+    beat_maxima = _beat_onset_maxima(segment, slow_beats, radius=2)
+    midpoints = [
+        int(round((a + b) / 2.0))
+        for a, b in zip(slow_beats[:-1], slow_beats[1:])
+        if 0 <= int(round((a + b) / 2.0)) < len(segment)
+    ]
+    if not beat_maxima or not midpoints:
+        return None
+    mid_maxima = _beat_onset_maxima(segment, midpoints, radius=2)
+    m_beat = float(np.mean(beat_maxima))
+    m_mid = float(np.mean(mid_maxima)) if mid_maxima else 0.0
+    if m_beat <= 1e-12 or m_mid / m_beat >= 0.8:
+        return None
+    periodicity_slow = _periodicity_at_lag(segment, slow_period)
+    conf_slow, _ = rhythm_confidence(segment, slow_beats, periodicity_slow)
+    beat_times = [float(i) / frame_rate for i in slow_beats]
+    slow_bpm = tempo_from_tracked_beats(beat_times)
+    if slow_bpm is None:
+        return None
+    return slow_beats, slow_bpm, conf_slow
+
+
 def rhythm_confidence(onset_env, beat_frames, periodicity):
     """Return a bounded confidence score; it is a score, not a probability."""
     if len(beat_frames) < 2:
@@ -794,6 +855,16 @@ def local_pulse_1hz(mag, t_frames, frame_rate, duration_s):
         beat_times = [float(i) / frame_rate for i in beat_frames]
         tracked_bpm = tempo_from_tracked_beats(beat_times)
         bpm = tracked_bpm if tracked_bpm is not None else estimated_bpm
+        # Octave check: in busy passages the estimator can lock onto the
+        # subdivision (half the true period). If the slower reading explains
+        # this same trailing window essentially as well and the midway onsets
+        # are distinctly weaker, the slower tactus is the measurement.
+        if bpm is not None:
+            fold = _octave_fold_candidate(segment, frame_rate, period, LOCAL_PULSE_MIN_BEATS)
+            if fold is not None:
+                slow_beats, slow_bpm, conf_slow = fold
+                if conf_slow >= conf - 0.05:
+                    beat_frames, bpm, conf = slow_beats, slow_bpm, conf_slow
         ok = bool(conf >= LOCAL_PULSE_CONFIDENCE_GATE and len(beat_frames) >= LOCAL_PULSE_MIN_BEATS and bpm is not None)
         tempo.append(float(bpm) if ok else None)
         confidence.append(float(conf))
