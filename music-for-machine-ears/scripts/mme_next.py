@@ -103,6 +103,42 @@ def make_slice(obj, index, seconds):
     melodic_contour = slice_local_series(obj.get("melodic_contour", {})) if obj.get("melodic_contour", {}).get("available") else None
     local_pulse = slice_local_series(obj.get("local_pulse", {}))
 
+    # Recurrence is exposed as a compact per-slice summary only: the strongest
+    # gated candidate whose current second falls inside this slice. Every
+    # reported match range ends before its current second by construction
+    # (minimum-gap causal matching), so nothing here reaches into later audio.
+    recurrence_summary = None
+    rec_container = obj.get("recurrence", {})
+    rec_series = rec_container.get("time_series_1hz") if isinstance(rec_container, dict) else None
+    if isinstance(rec_series, dict):
+        rec_times = rec_series.get("t_s", [])
+        rec_ids = [i for i, t in enumerate(rec_times) if in_window(float(t), start, end, last)]
+        sims = rec_series.get("best_similarity", [])
+        cands = rec_series.get("candidate", [])
+        starts = rec_series.get("match_start_s", [])
+        ends = rec_series.get("match_end_s", [])
+        margins = rec_series.get("margin_over_second_best", [])
+        strongest = None
+        n_candidates = 0
+        for i in rec_ids:
+            if i < len(cands) and cands[i]:
+                n_candidates += 1
+                if strongest is None or float(sims[i]) > strongest["similarity"]:
+                    strongest = {
+                        "t_s": rec_times[i],
+                        "similarity": round_delivery_value(float(sims[i])),
+                        "match_start_s": starts[i],
+                        "match_end_s": ends[i],
+                        "margin_over_second_best": (
+                            None if i >= len(margins) or margins[i] is None
+                            else round_delivery_value(float(margins[i]))
+                        ),
+                    }
+        recurrence_summary = {
+            "seconds_with_candidate": n_candidates,
+            "strongest_candidate_in_slice": strongest,
+        }
+
     chroma = []
     for item in obj.get("harmony", {}).get("chroma_bins_2s_C_to_B", []):
         a, b = float(item["start"]), float(item["end"])
@@ -142,6 +178,7 @@ def make_slice(obj, index, seconds):
             "spatial": spatial,
             "melodic_contour": melodic_contour,
             "local_pulse": local_pulse,
+            "recurrence": recurrence_summary,
             "harmony": {"chroma_bins_2s_C_to_B": chroma},
             "structure": {"events": events},
             "rhythm": {
@@ -178,6 +215,7 @@ def graph_refs(obj, input_path):
         f"{slug}_stereo_width.png",
         f"{slug}_salient_pitch.png",
         f"{slug}_local_pulse.png",
+        f"{slug}_recurrence.png",
     ]
     return [str((input_path.parent / name).resolve()) for name in names if (input_path.parent / name).exists()]
 
@@ -219,6 +257,11 @@ def make_summary(obj, input_path, journal_path):
                 "method": obj.get("local_pulse", {}).get("method"),
                 "summary": obj.get("local_pulse", {}).get("summary"),
                 "note": obj.get("local_pulse", {}).get("note"),
+            },
+            "recurrence": {
+                "method": obj.get("recurrence", {}).get("method"),
+                "summary": obj.get("recurrence", {}).get("summary"),
+                "note": obj.get("recurrence", {}).get("note"),
             },
             "spectral_bands": {
                 "method": obj.get("spectral_bands", {}).get("method"),
