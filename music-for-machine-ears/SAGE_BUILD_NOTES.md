@@ -1,11 +1,96 @@
-# Sage build notes — 1.3.0-sage.1
+# Sage build notes — 1.4.0-sage.1
 
-This is the third grounded expansion of the Sage experimental MME branch. It
-keeps the 1.1 sensory channels and the 1.2 pitch/pulse channels, and adds one
-ability that materially affects how a listener can experience musical form:
-recognizing when material comes back.
+This is the fourth grounded expansion of the Sage experimental MME branch.
+It keeps the 1.1 sensory channels, the 1.2 pitch/pulse channels, and the
+1.3 recurrence channel, and adds the first learned layer: hearing whether
+someone is singing, and what the words are.
 
-## New in this pass (1.3)
+## New in this pass (1.4)
+
+### Vocal / lyric channel (optional learned layer)
+
+- runs once at sensory-object build time (roughly 0.2–0.35× realtime on
+  CPU — cheap per song, far too slow per digest slice) and stores a
+  `vocals` block in the sensory object: presence verdict + confidence, the
+  gate evidence, a timestamped transcript, the full text, and a 1 Hz
+  vocal-activity series alongside the other `time_series_1hz` channels;
+- two evidence streams, combined conservatively. A DSP heuristic stream
+  (vocal-band energy share 300–3400 Hz, formant concentration 500–1500 Hz,
+  harmonicity over 60–500 Hz fundamentals, blended 0.35/0.20/0.45) is
+  computed per 5-second slice and over each transcription segment's exact
+  waveform. A faster-whisper pass (`base`, CPU int8, word timestamps on)
+  transcribes. The gate: **present** requires coverage ≥ 0.15, mean word
+  probability ≥ 0.50, mean avg_logprob ≥ −1.0, and mean in-segment
+  heuristic agreement ≥ 0.30; **absent** on coverage < 0.03, or word prob
+  < 0.35 with agreement < 0.30, or avg_logprob < −1.5, or no segments;
+  anything between is **uncertain**, reported with its evidence;
+- per-slice activity is whisper coverage corroborated by the heuristic
+  score, resampled to 1 Hz piecewise-constantly; when the verdict is
+  absent the series is forced to 0, so the junk fragments whisper emits
+  on instrumentals cannot leak into it;
+- sequential delivery (`mme_next.py`) exposes per-slice activity plus the
+  lyric lines whose segment *starts* inside the current slice — each line
+  surfaces exactly once, in sequence — while the verdict, confidence,
+  evidence, and full transcript are withheld until the summary stage;
+- faster-whisper is an **optional** dependency. Missing (or `--no-vocals`),
+  the block reports `available: false`, presence `uncertain`, confidence
+  0, and the reason; generation never fails because of this channel. The
+  layer is provenance-marked in the block itself as learned output, not
+  core DSP sensory truth — the posture the 1.3 notes required of learned
+  layers.
+
+### Tuning and validation (1.4)
+
+The channel exists because of a measured miss: a crude pitch/energy pass
+over a 30-second clip reported "no voice" and flattened a soft male lead
+vocal into the piano underneath him. Three findings from the prototype
+diagnosis are baked into the defaults:
+
+- **Silero VAD rejects sung vocals.** With `vad_filter=True`, only the
+  first lyric line of the validation clip survived; with VAD off, the
+  full lyric transcribed verbatim. VAD therefore stays off and
+  hallucination control is the gate's job.
+- **`no_speech_prob` cannot be gated on for singing.** Whisper reported
+  ~0.63 on the vocal clip while transcribing it word-perfectly. It is
+  recorded as evidence only.
+- **Heuristics alone would false-positive badly.** On the known
+  instrumental, slice heuristic scores ran 0.24–0.81 (piano/strings are
+  harmonic and vocal-band-rich). Heuristics localize and corroborate;
+  the transcription gate detects. Also: faster-whisper 1.2.1 + current
+  PyAV is broken (`metadata_errors` kwarg), so the pass receives the
+  decoded 16 kHz mono array directly and never touches the PyAV path.
+
+Ground-truth regression cases (in `tests/test_vocal_channel.py`, skipped
+when faster-whisper or the fixture audio is unavailable):
+
+- the 30 s hiatus clip (male vocal + piano): verdict **present**,
+  confidence 0.87, coverage 0.86 — and the six-line lyric transcribed
+  verbatim ("The world is asleep / the city is a ghost / but we are
+  awake…"); per-slice activity 0.83/0.93/0.70/0.92/0.94/0.47 tracks the
+  singing, dipping in the final fade;
+- "First Test in the New House" (instrumental, no vocals): verdict
+  **absent**, confidence 0.87–0.90; whisper hallucinated only two junk
+  fragments ("." and "You", word prob 0.017), the gate rejected them,
+  and the activity series is 0.0 throughout;
+- "Gold After Fire" (no ground truth asserted): verdict absent, zero
+  segments — consistent with the register's instrumental version,
+  reported as a finding only.
+
+Known limits: very quiet/whispered or heavily processed vocals may still
+land in `uncertain`; gate thresholds were tuned on English singing;
+overlapping voices and choirs are untested; the transcript is a machine
+transcription and can err. Default model stays `base` — `small` garbled
+the validation clip's final line where `base` was verbatim, so bigger is
+not automatically better here; re-tune if the model ever changes.
+
+## Previous pass (1.3.0-sage.1)
+
+The third grounded expansion. It kept the 1.1 sensory channels and the
+1.2 pitch/pulse channels, and added one ability that materially affects
+how a listener can experience musical form: recognizing when material
+comes back.
+
+### Causal passage recurrence (1.3)
 
 ### Causal passage recurrence
 
@@ -103,15 +188,20 @@ sequential slice.
 Run:
 
 ```bash
-python -m unittest tests/test_experimental_features.py -v
+python -m unittest tests/test_experimental_features.py tests/test_vocal_channel.py -v
 ```
+
+(The vocal-channel ground-truth tests skip themselves when faster-whisper
+or their fixture audio is unavailable; the degradation and no-leak tests
+always run.)
 
 ## Deliberate limits
 
 Still not claimed: instrument identity, vocal identity/character, exact melody
-transcription, exact chords/voicings, lyrics, or source-separated stems. Learned
-layers such as speech transcription or source separation should remain optional and
-provenance-marked rather than silently becoming core sensory truth.
+transcription, exact chords/voicings, or source-separated stems. Lyrics are
+claimed only through the 1.4 vocal channel: a gated, provenance-marked
+machine transcription from an optional learned layer, never silently
+treated as core sensory truth.
 
 ## Next experiments
 
@@ -120,5 +210,6 @@ provenance-marked rather than silently becoming core sensory truth.
    nulls over plausible false contours.
 3. Tune the local-pulse window/gate on rubato, halftime/double-time, and percussion-
    light music.
-4. Only after those tests, consider a confidence-gated harmonic-movement layer or
-   optional source-separated listening.
+4. Tune the vocal gate on quiet/whispered, heavily processed, non-English, and
+   choral material; consider source separation only if isolating a vocal stem
+   (not merely detecting one) becomes a real need.

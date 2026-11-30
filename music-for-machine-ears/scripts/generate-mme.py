@@ -107,6 +107,38 @@ RECURRENCE_MAX_FLATNESS = 0.65
 RECURRENCE_BAND_WEIGHT = 0.5
 RECURRENCE_BRIGHTNESS_WEIGHT = 0.25
 
+# Vocal channel (1.4) is an OPTIONAL learned layer, provenance-marked as such
+# rather than core sensory truth. A DSP heuristic stream (vocal-band energy,
+# formant concentration, harmonicity over plausible voice fundamentals)
+# localizes voice-like energy, and a faster-whisper transcription pass
+# detects: the heuristics alone fire on piano and strings, so they are never
+# sufficient on their own. The decision gate is deliberately biased against
+# false positives, because a false "vocals present" on an instrumental is
+# the failure mode that matters most for the listening workflow.
+#
+# faster-whisper is an optional dependency. When it is not installed (or the
+# channel is disabled), the channel degrades gracefully: presence is
+# "uncertain" with the reason recorded, never a guessed verdict.
+#
+# Two measured findings are baked into the defaults:
+# - Silero VAD stays OFF: it is tuned for speech and rejects soft sung
+#   vocals (VAD on, only the first lyric line of the validation clip
+#   survived; VAD off, the full lyric transcribed verbatim).
+# - no_speech_prob is recorded as evidence but never gated on: whisper
+#   reports ~0.63 for soft singing even when its transcript is exact.
+# The transcription pass receives the decoded 16 kHz mono array directly,
+# because faster-whisper 1.2.1's file path goes through PyAV, whose current
+# release broke the metadata_errors kwarg it relies on.
+VOCAL_SLICE_S = 5.0
+VOCAL_MODEL = "base"
+VOCAL_TARGET_SR = 16000
+VOCAL_GATE_MIN_COVERAGE = 0.15
+VOCAL_GATE_MIN_WORD_PROB = 0.50
+VOCAL_GATE_MIN_LOGPROB = -1.0
+VOCAL_GATE_MIN_HEURISTIC_AGREEMENT = 0.30
+VOCAL_ABSENT_MAX_COVERAGE = 0.03
+VOCAL_ABSENT_MAX_LOGPROB = -1.5
+
 NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
 MAJOR_KEY_NAMES = ["C","Db","D","Eb","E","F","F#","G","Ab","A","Bb","B"]
 MINOR_KEY_NAMES = ["C","C#","D","Eb","E","F","F#","G","G#","A","Bb","B"]
@@ -1157,6 +1189,255 @@ def recurrence_1hz(chroma, t_frames, duration_s, band_ratio_1hz, bright_1hz, fla
     }
 
 
+def _vocal_band_energy_ratio(seg, sr, lo, hi):
+    n = len(seg)
+    if n == 0:
+        return 0.0
+    spec = np.abs(np.fft.rfft(seg * np.hanning(n), n=8192 if n < 8192 else None))
+    freqs = np.fft.rfftfreq(len(spec) * 2 - 2, 1 / sr)[: len(spec)]
+    total = spec[(freqs >= 50) & (freqs <= 8000)].sum()
+    if total <= 0:
+        return 0.0
+    band = spec[(freqs >= lo) & (freqs <= hi)].sum()
+    return float(band / total)
+
+
+def _vocal_harmonicity(seg, sr):
+    """Normalised autocorrelation peak over voice-fundamental lags (60-500 Hz)."""
+    seg = seg - seg.mean()
+    energy = float(np.dot(seg, seg))
+    if energy <= 0:
+        return 0.0
+    ac = np.correlate(seg, seg, mode="full")[len(seg) - 1:]
+    lo = int(sr / 500)   # 500 Hz max f0
+    hi = int(sr / 60)    # 60 Hz min f0
+    hi = min(hi, len(ac) - 1)
+    if hi <= lo:
+        return 0.0
+    return float(np.clip(ac[lo:hi].max() / energy, 0.0, 1.0))
+
+
+def _vocal_heuristic_score(seg, sr):
+    """Blended DSP voice-likeness of one waveform segment.
+
+    Harmonicity is weighted most because it is the most voice-specific of
+    the three features. This score localizes and corroborates; it never
+    detects on its own (piano and strings score high too).
+    """
+    if len(seg) < sr // 4:
+        return 0.0
+    vb = _vocal_band_energy_ratio(seg, sr, 300, 3400)     # vocal band share
+    fb = _vocal_band_energy_ratio(seg, sr, 500, 1500)     # formant concentration
+    ha = _vocal_harmonicity(seg, sr)
+    return float(np.clip(0.35 * vb + 0.20 * fb + 0.45 * ha, 0.0, 1.0))
+
+
+def _vocal_heuristic_slices(y, sr, slice_s):
+    step = int(round(slice_s * sr))
+    n_slices = max(1, int(math.ceil(len(y) / step)))
+    out = []
+    for i in range(n_slices):
+        seg = y[i * step:(i + 1) * step]
+        if len(seg) == 0:
+            continue
+        out.append({
+            "start_s": round(i * slice_s, 2),
+            "end_s": round(min((i + 1) * slice_s, len(y) / sr), 2),
+            "heuristic_score": round(_vocal_heuristic_score(seg, sr), 3),
+        })
+    return out
+
+
+def _vocal_whisper_pass(y16, model_name):
+    """Transcribe a decoded 16 kHz mono array with faster-whisper.
+
+    Array input avoids the broken PyAV file path in faster-whisper 1.2.1.
+    VAD is deliberately OFF (see the VOCAL_* config note): the bundled
+    Silero VAD rejects soft sung vocals.
+    """
+    from faster_whisper import WhisperModel
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(
+        y16, vad_filter=False, word_timestamps=True,
+        condition_on_previous_text=False, beam_size=5,
+    )
+    segs = []
+    for s in segments:
+        words = [w.probability for w in (s.words or [])]
+        segs.append({
+            "start": round(float(s.start), 2),
+            "end": round(float(s.end), 2),
+            "text": s.text.strip(),
+            "avg_logprob": round(float(s.avg_logprob), 3),
+            "no_speech_prob": round(float(s.no_speech_prob), 3),
+            "_word_probs": words,
+        })
+    return segs, {
+        "language": info.language,
+        "language_probability": round(float(info.language_probability), 3),
+    }
+
+
+def _vocal_decide(duration, segs):
+    """Three-way presence verdict from whisper evidence + DSP agreement."""
+    if not segs:
+        return "absent", 0.85, {"reason": "whisper found no speech segments"}
+    covered = sum(s["end"] - s["start"] for s in segs)
+    coverage = covered / duration if duration > 0 else 0.0
+    nsp = float(np.mean([s["no_speech_prob"] for s in segs]))
+    lp = float(np.mean([s["avg_logprob"] for s in segs]))
+    wprobs = [p for s in segs for p in s.get("_word_probs", [])]
+    wmean = float(np.mean(wprobs)) if wprobs else 0.0
+    agree = float(np.mean([s.get("heuristic_score", 0.0) for s in segs]))
+    ev = {"whisper_coverage": round(coverage, 3),
+          "mean_no_speech_prob": round(nsp, 3),
+          "mean_avg_logprob": round(lp, 3),
+          "mean_word_prob": round(wmean, 3),
+          "heuristic_agreement_in_segments": round(agree, 3),
+          "segment_count": len(segs)}
+    # Present: substantial coverage, confident words, sane logprob, and the
+    # DSP stream hears voice-like energy in the same regions.
+    # no_speech_prob is NOT a hard gate (see config note).
+    if (coverage >= VOCAL_GATE_MIN_COVERAGE and wmean >= VOCAL_GATE_MIN_WORD_PROB
+            and lp >= VOCAL_GATE_MIN_LOGPROB and agree >= VOCAL_GATE_MIN_HEURISTIC_AGREEMENT):
+        conf = float(np.clip(0.35 + 0.25 * min(coverage * 2, 1) +
+                             0.25 * wmean + 0.15 * agree, 0, 0.98))
+        return "present", round(conf, 2), ev
+    if (coverage < VOCAL_ABSENT_MAX_COVERAGE
+            or (wmean < 0.35 and agree < VOCAL_GATE_MIN_HEURISTIC_AGREEMENT)
+            or lp < VOCAL_ABSENT_MAX_LOGPROB):
+        return "absent", round(float(np.clip(0.6 + 0.3 * (1 - wmean), 0, 0.95)), 2), ev
+    return "uncertain", 0.5, ev
+
+
+def analyze_vocals(y, sr, duration_s, enabled=True):
+    """Optional vocal/lyric channel over the already-loaded mono waveform.
+
+    Runs once at sensory-object build time (too slow per digest slice).
+    Degrades gracefully: any failure -- the optional faster-whisper
+    dependency missing, the channel disabled, or a transcription error --
+    yields presence "uncertain" with the reason recorded, never a crash
+    and never a guessed verdict.
+    """
+    n = int(math.ceil(duration_s))
+    method = (
+        "optional learned layer: faster-whisper transcription with VAD off, gated by coverage, "
+        "word-probability, and logprob thresholds plus DSP voice-band heuristic agreement; "
+        "heuristics localize and corroborate, transcription detects"
+    )
+    base = {
+        "method": method,
+        "model": VOCAL_MODEL,
+        "provenance": (
+            "learned transcription layer (faster-whisper, CPU int8); provenance-marked learned "
+            "output, not core DSP sensory truth"
+        ),
+        "time_series_1hz": {"t_s": list(range(n)), "vocal_activity": [0.0] * n},
+        "transcript": [],
+        "full_text": "",
+    }
+
+    def unavailable(reason):
+        return {
+            **base,
+            "available": False,
+            "presence": "uncertain",
+            "confidence": 0.0,
+            "evidence": {"reason": reason},
+            "note": (
+                "Vocal channel unavailable in this run; an absent verdict here is not evidence "
+                "that the track has no vocals."
+            ),
+        }
+
+    if not enabled:
+        return unavailable("vocal channel disabled for this run (--no-vocals)")
+    try:
+        import faster_whisper  # noqa: F401
+    except Exception:
+        return unavailable("faster-whisper is not installed; vocal channel unavailable")
+
+    # Resample the canonical mono waveform to the transcription rate.
+    if sr == VOCAL_TARGET_SR:
+        y16 = y.astype(np.float32)
+    else:
+        g = math.gcd(int(sr), VOCAL_TARGET_SR)
+        y16 = signal.resample_poly(
+            y, VOCAL_TARGET_SR // g, int(sr) // g
+        ).astype(np.float32)
+    duration16 = len(y16) / VOCAL_TARGET_SR
+
+    slices = _vocal_heuristic_slices(y16, VOCAL_TARGET_SR, VOCAL_SLICE_S)
+    try:
+        segs, winfo = _vocal_whisper_pass(y16, VOCAL_MODEL)
+    except Exception as exc:  # model download / runtime failure: degrade, don't crash
+        return unavailable(f"transcription failed: {str(exc)[:200]}")
+    for s in segs:
+        seg_wave = y16[int(s["start"] * VOCAL_TARGET_SR):int(s["end"] * VOCAL_TARGET_SR)]
+        s["heuristic_score"] = round(_vocal_heuristic_score(seg_wave, VOCAL_TARGET_SR), 3)
+
+    presence, confidence, evidence = _vocal_decide(duration16, segs)
+
+    # Per-slice vocal activity: whisper coverage in the slice, corroborated
+    # by the heuristic score. Activity is 0 where whisper heard nothing,
+    # and forced to 0 everywhere when the verdict is absent, so junk
+    # fragments whisper emits on instrumentals cannot leak into the series.
+    for sl in slices:
+        cov = 0.0
+        for s in segs:
+            lo = max(sl["start_s"], s["start"]); hi = min(sl["end_s"], s["end"])
+            if hi > lo:
+                cov += hi - lo
+        span = sl["end_s"] - sl["start_s"]
+        frac = cov / span if span > 0 else 0.0
+        sl["whisper_coverage"] = round(frac, 3)
+        if presence == "absent":
+            sl["vocal_activity"] = 0.0
+        else:
+            sl["vocal_activity"] = round(float(np.clip(
+                0.75 * frac + 0.25 * frac * sl["heuristic_score"] +
+                (0.15 * sl["heuristic_score"] if presence == "present" and frac > 0 else 0),
+                0, 1)), 3)
+
+    # Resample the 5 s slice activity to the shared 1 Hz grid (piecewise
+    # constant: each second takes the activity of the slice containing it).
+    activity_1hz = []
+    for t in range(n):
+        idx = min(int(t // VOCAL_SLICE_S), len(slices) - 1) if slices else 0
+        activity_1hz.append(float(slices[idx]["vocal_activity"]) if slices else 0.0)
+
+    transcript = [
+        {
+            "start": s["start"],
+            "end": s["end"],
+            "text": s["text"],
+            "avg_logprob": s["avg_logprob"],
+            "no_speech_prob": s["no_speech_prob"],
+            "heuristic_score": s["heuristic_score"],
+        }
+        for s in segs
+    ] if presence != "absent" else []
+
+    return {
+        **base,
+        "available": True,
+        "presence": presence,
+        "confidence": confidence,
+        "evidence": evidence,
+        "language": winfo,
+        "transcript": transcript,
+        "full_text": " ".join(s["text"] for s in transcript),
+        "time_series_1hz": {"t_s": list(range(n)), "vocal_activity": activity_1hz},
+        "slices_5s": slices,
+        "note": (
+            "Presence is a gated three-way verdict (present/absent/uncertain) with its evidence "
+            "recorded; an uncertain verdict should be surfaced with its evidence, not rounded. "
+            "The transcript is a machine transcription of sung or spoken voice and can err, "
+            "especially on quiet, processed, or non-English vocals."
+        ),
+    }
+
+
 def chroma_from_mag(f, mag, octave_center=SENSORY_CHROMA_OCTAVE_CENTER, octave_width=SENSORY_CHROMA_OCTAVE_WIDTH):
     # Smooth STFT-to-chroma projection. Hard-assigning each FFT bin to one pitch
     # class lets harmonics dominate pitch-class evidence; a smooth filterbank is
@@ -1535,7 +1816,7 @@ def output_base_name(audio_path, title="", artist="", slug=None):
     audio_stem = os.path.splitext(os.path.basename(audio_path))[0]
     return filename_slug(audio_stem)
 
-def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
+def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=True):
     os.makedirs(out_dir, exist_ok=True)
     output_base = output_base_name(audio_path, title, artist, slug)
 
@@ -1625,6 +1906,11 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         ],
         harmonic_change,
     )
+
+    # Optional vocal/lyric channel (learned layer). Runs once here, at
+    # build time, over the canonical mono waveform; degrades gracefully
+    # when faster-whisper is unavailable.
+    vocals_block = analyze_vocals(y, sr, duration_s, enabled=vocals)
 
     # Causal passage recurrence over the same 1Hz features. Each second is
     # matched only against passages separated from it by a minimum gap.
@@ -1805,6 +2091,21 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
             recurrence_path = os.path.join(out_dir, f"{output_base}_recurrence.png")
             plt.savefig(recurrence_path, dpi=200); plt.close()
 
+    # 12) Vocal activity (optional learned channel; only when it heard something)
+    vocals_path = None
+    voc_series = vocals_block.get("time_series_1hz", {})
+    if vocals_block.get("available") and voc_series:
+        plot_activity = voc_series.get("vocal_activity", [])
+        if plot_activity and any(v > 0.0 for v in plot_activity):
+            plt.figure(figsize=(12, 3))
+            plt.plot(voc_series.get("t_s", []), plot_activity)
+            plt.title("Vocal Activity — gated transcription + DSP heuristic (learned layer)")
+            plt.xlabel("Time (s)")
+            plt.ylabel("Activity (0-1)")
+            plt.tight_layout()
+            vocals_path = os.path.join(out_dir, f"{output_base}_vocals.png")
+            plt.savefig(vocals_path, dpi=200); plt.close()
+
     # ---- JSON ----
     obj = {
         "meta": {
@@ -1825,6 +2126,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
                 "time-domain dynamics, optional stereo mid/side cues, structural novelty, "
                 "confidence-gated salient pitch contour, causal trailing-window local pulse, "
                 "causal fingerprint recurrence, "
+                "optional gated vocal/lyric channel (learned transcription layer, provenance-marked), "
                 "native rhythm onset + FFT autocorr + DP beat tracking, "
                 "smooth STFT sensory chroma + separate lower/mid key-analysis chroma + key-profile correlation, "
                 "1Hz aggregation, events, 10s interpretive map."
@@ -1853,6 +2155,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         "rhythm": rhythm,
         "local_pulse": local_pulse,
         "recurrence": recurrence,
+        "vocals": vocals_block,
         "melodic_contour": melodic_contour,
         "harmony": {
             "chroma_mean_12_C_to_B": [float(x) for x in chroma_mean],
@@ -1884,6 +2187,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None):
         "salient_pitch": pitch_path,
         "local_pulse": pulse_path,
         "recurrence": recurrence_path,
+        "vocals": vocals_path,
     }
 
 if __name__ == "__main__":
@@ -1898,7 +2202,12 @@ if __name__ == "__main__":
         default=None,
         help="Optional canonical output-name override; otherwise uses title + artist when provided, then the input audio filename",
     )
+    ap.add_argument(
+        "--no-vocals",
+        action="store_true",
+        help="Skip the optional vocal/lyric channel (it also degrades gracefully when faster-whisper is not installed)",
+    )
     args = ap.parse_args()
 
-    out = generate_mme(args.audio, args.out_dir, args.title, args.artist, args.slug)
+    out = generate_mme(args.audio, args.out_dir, args.title, args.artist, args.slug, vocals=not args.no_vocals)
     print("Wrote:", out)
