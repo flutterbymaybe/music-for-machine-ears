@@ -276,7 +276,6 @@ MME gives you some aspects of the audio directly, some only as measured proxies,
 
 MME does not currently provide:
 
-- exact lyrics or spoken words
 - exact melody as a line or hummable tune
 - instrument identity
 - vocal character
@@ -295,6 +294,7 @@ If one of these seems suggested by the experience, it may shape your metaphor or
 - **Rhythm** is trustworthy only when `pulse_reliable` is true. `tempo_confidence` is a score, not a probability; `confidence_gate` reports the threshold used to accept or reject the pulse.
 - **Local pulse** is a separate causal trailing-window estimate. Each second uses only audio that has already elapsed, so it can reveal pulse movement without future leakage. It may lag abrupt tempo changes because it summarizes recent context, and unreliable windows are `null`.
 - **Salient pitch contour** is a confidence-gated periodic-pitch proxy, not exact melody transcription. A reliable value may correspond to voice, bass, melody, or another prominent periodic source; do not infer source identity from the pitch alone. `unknown`/`null` is an intentional result when the spectrum is ambiguous.
+- **Vocals** are an optional learned layer, not core sensory truth. When the `vocals` block is `available`, its `presence` is a gated three-way verdict (present / absent / uncertain) with the gate evidence recorded; trust the verdict only as far as its confidence and evidence support, and treat `uncertain` as an honest answer to surface, not to round. The `transcript` is a machine transcription and can err, especially on quiet, processed, or non-English vocals. When the block is `available: false`, no verdict was possible in that run — that is not evidence that the track has no vocals. In sequential slices, lyric lines surface only in the slice where their segment starts; the verdict and full transcript arrive at the summary stage.
 - In sequential slices, `pulse_reliable` retains that whole-track reliability judgment while `beats_count` counts only detected beat timestamps inside the current slice. A short tail can therefore have `pulse_reliable: true` and `beats_count: 0` without contradiction.
 - **Salient events** mark notable measured changes, not named musical events or specific sounds.
 - **Interpretive-map tiers** are relative to the current track's own 25th/75th-percentile thresholds. They describe variation within that song; they cannot tell you that the entire piece is objectively quiet, loud, dark, bright, or otherwise extreme compared with other music.

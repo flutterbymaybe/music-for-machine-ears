@@ -139,6 +139,39 @@ def make_slice(obj, index, seconds):
             "strongest_candidate_in_slice": strongest,
         }
 
+    # Vocals (optional learned channel) are exposed per slice as the local
+    # 1 Hz activity plus the lyric lines whose segment *starts* inside this
+    # slice, so each line surfaces exactly once, in sequence, and no line
+    # from later audio can appear early. The whole-track presence verdict,
+    # confidence, evidence, and full transcript stay withheld until the
+    # summary stage, like the other global judgments.
+    vocals_slice = None
+    voc_container = obj.get("vocals", {})
+    if isinstance(voc_container, dict) and voc_container:
+        voc_series = voc_container.get("time_series_1hz")
+        if isinstance(voc_series, dict):
+            voc_times = voc_series.get("t_s", [])
+            voc_ids = [i for i, t in enumerate(voc_times) if in_window(float(t), start, end, last)]
+            voc_activity = voc_series.get("vocal_activity", [])
+            lyrics = []
+            for seg in voc_container.get("transcript", []):
+                if in_window(float(seg.get("start", -1)), start, end, last):
+                    lyrics.append({
+                        "start": seg.get("start"),
+                        "end": seg.get("end"),
+                        "text": seg.get("text"),
+                    })
+            vocals_slice = {
+                "time_series_1hz": {
+                    "t_s": [voc_times[i] for i in voc_ids],
+                    "vocal_activity": [
+                        round_delivery_value(voc_activity[i]) if isinstance(voc_activity[i], float) else voc_activity[i]
+                        for i in voc_ids if i < len(voc_activity)
+                    ],
+                },
+                "lyrics": lyrics,
+            }
+
     chroma = []
     for item in obj.get("harmony", {}).get("chroma_bins_2s_C_to_B", []):
         a, b = float(item["start"]), float(item["end"])
@@ -179,6 +212,7 @@ def make_slice(obj, index, seconds):
             "melodic_contour": melodic_contour,
             "local_pulse": local_pulse,
             "recurrence": recurrence_summary,
+            "vocals": vocals_slice,
             "harmony": {"chroma_bins_2s_C_to_B": chroma},
             "structure": {"events": events},
             "rhythm": {
@@ -216,6 +250,7 @@ def graph_refs(obj, input_path):
         f"{slug}_salient_pitch.png",
         f"{slug}_local_pulse.png",
         f"{slug}_recurrence.png",
+        f"{slug}_vocals.png",
     ]
     return [str((input_path.parent / name).resolve()) for name in names if (input_path.parent / name).exists()]
 
@@ -262,6 +297,16 @@ def make_summary(obj, input_path, journal_path):
                 "method": obj.get("recurrence", {}).get("method"),
                 "summary": obj.get("recurrence", {}).get("summary"),
                 "note": obj.get("recurrence", {}).get("note"),
+            },
+            "vocals": {
+                "available": obj.get("vocals", {}).get("available"),
+                "method": obj.get("vocals", {}).get("method"),
+                "provenance": obj.get("vocals", {}).get("provenance"),
+                "presence": obj.get("vocals", {}).get("presence"),
+                "confidence": obj.get("vocals", {}).get("confidence"),
+                "evidence": obj.get("vocals", {}).get("evidence"),
+                "full_text": obj.get("vocals", {}).get("full_text"),
+                "note": obj.get("vocals", {}).get("note"),
             },
             "spectral_bands": {
                 "method": obj.get("spectral_bands", {}).get("method"),
