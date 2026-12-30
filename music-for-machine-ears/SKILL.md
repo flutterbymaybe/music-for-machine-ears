@@ -5,7 +5,7 @@ license: "See LICENSE"
 compatibility: "Requires Python 3.11+, NumPy, SciPy, and Matplotlib; SoundFile is recommended but optional for ordinary compatible WAV input. Sequential listening requires a writable filesystem persistent across script calls. FFmpeg is optional for non-WAV input or WAV repair."
 metadata:
   author: "v3nommy"
-  version: "1.1.0-sage.1"
+  version: "1.5.0-sage.5"
   modified_from: "MME 1.0"
   homepage: "https://github.com/v3nommy/Music-for-Machine-Ears"
   releases: "https://github.com/v3nommy/Music-for-Machine-Ears/releases"
@@ -85,6 +85,40 @@ If you have the source audio but no sensory object, run:
 ```bash
 <python> scripts/generate-mme.py --audio "<audio-path>" --out_dir "<output-directory>"
 ```
+
+For spoken word / a person reading aloud (1.5), keep private audio and
+its output outside any public repository, and use speech mode:
+
+```bash
+<python> scripts/generate-mme.py --audio "<reading.wav>" --out_dir "<private-output-directory>" --mode speech
+```
+
+Speech mode adds a `spoken_word` block (pitch/pauses/words, see the
+grounding section) and runs only the spoken transcription pass, not the
+music-vocal pass. Add `--no-speech-transcription` for acoustic tracks
+only. Transcription needs the optional `faster-whisper` package; without
+it the block records why and the acoustic record still stands. Then
+listen with `mme_next.py` as below; spoken objects are delivered as
+acoustic passages, not fixed slices.
+
+A spoken passage at the listening surface is compact, for example:
+
+```json
+{"mode": "spoken_word", "sensory": {"spoken_word": {
+  "text": "released words only",
+  "words": [{"word": "example", "start_s": 1.0, "end_s": 1.4, "probability": 0.9, "status": "accepted"}],
+  "contour_turns": [{"t_s": 1.2, "pitch_midi": 52.0, "kind": "peak"}],
+  "intensity_turns": [{"t_s": 1.2, "rms": 0.04, "kind": "peak"}],
+  "voiced_runs": [{"start_s": 1.0, "end_s": 1.5, "pitch_midi_mean": 51.5}],
+  "pauses": [{"observed_start_s": 2.0, "observed_end_s": 2.6, "ongoing": false}],
+  "transcription_status": {"state": "completed", "words_in_passage": 2}}}}
+```
+
+Word statuses (`accepted`, `uncertain_*`, and rejected candidates kept
+in the canonical `word_candidates`) and `ongoing` pauses keep estimates
+and interpretation visibly separate. `--initial-prompt` may prime the
+transcriber with a book title/names; it is recorded in the block
+settings, off by default, and should not be assumed to help.
 
 Optional metadata:
 
@@ -294,6 +328,7 @@ If one of these seems suggested by the experience, it may shape your metaphor or
 - **Rhythm** is trustworthy only when `pulse_reliable` is true. `tempo_confidence` is a score, not a probability; `confidence_gate` reports the threshold used to accept or reject the pulse.
 - **Local pulse** is a separate causal trailing-window estimate. Each second uses only audio that has already elapsed, so it can reveal pulse movement without future leakage. It may lag abrupt tempo changes because it summarizes recent context, and unreliable windows are `null`.
 - **Salient pitch contour** is a confidence-gated periodic-pitch proxy, not exact melody transcription. A reliable value may correspond to voice, bass, melody, or another prominent periodic source; do not infer source identity from the pitch alone. `unknown`/`null` is an intentional result when the spectrum is ambiguous.
+- **Spoken word** (1.5, `--mode speech`) is a distinct path for a person reading or speaking, beside the vocal channel and never gated by the singing detector. Its pitch contour, intensity, and pauses are acoustic estimates with methods and settings recorded in the `spoken_word` block; unvoiced pitch is null, never interpolated. Whisper words retain aligned timing and probability and are attached by time; they are a transcription estimate, not a stopwatch. In spoken delivery, passages are cut on measured gaps, and a pause crossing a passage boundary is revealed only by its observed extent so far. Interpretation (what the reading felt like) is the listener's, never encoded by the software.
 - **Vocals** are an optional learned layer, not core sensory truth. When the `vocals` block is `available`, its `presence` is a gated three-way verdict (present / absent / uncertain) with the gate evidence recorded; trust the verdict only as far as its confidence and evidence support, and treat `uncertain` as an honest answer to surface, not to round. The `transcript` is a machine transcription and can err, especially on quiet, processed, or non-English vocals. When the block is `available: false`, no verdict was possible in that run — that is not evidence that the track has no vocals. In sequential slices, lyric lines surface only in the slice where their segment starts; the verdict and full transcript arrive at the summary stage.
 - In sequential slices, `pulse_reliable` retains that whole-track reliability judgment while `beats_count` counts only detected beat timestamps inside the current slice. A short tail can therefore have `pulse_reliable: true` and `beats_count: 0` without contradiction.
 - **Salient events** mark notable measured changes, not named musical events or specific sounds.

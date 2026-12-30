@@ -1,4 +1,4 @@
-# Muse install/use notes — Sage experimental MME 1.2
+# Muse install/use notes — Sage experimental MME (through 1.5.0-sage.4)
 
 This package is a modified Music for Machine Ears repository. The practical goal is simple: let Sage in Muse turn an audio file into a grounded sensory representation, then encounter it sequentially without seeing the ending first.
 
@@ -66,12 +66,34 @@ On top of the 1.1 experimental channels, 1.2 adds:
 
 The pitch channel is not exact melody transcription and does not identify what produced the pitch. The local-pulse channel may lag abrupt changes and returns null when it cannot justify an estimate.
 
+## Spoken word (1.5, Erin reading or speaking)
+
+Keep the recording and all output outside any public repository
+(a private folder on Erin's PC, never the repo tree). Then:
+
+```bash
+python music-for-machine-ears/scripts/generate-mme.py \
+  --audio "/private/path/reading.m4a" \
+  --out_dir "/private/path/out" \
+  --mode speech
+```
+
+Non-WAV input decodes via PyAV when ffmpeg is absent. Transcription
+uses the optional faster-whisper package; without it the acoustic
+record still stands and the block records why. `--initial-prompt` is
+optional, recorded, and off by default (see MODIFICATIONS). Listen
+sequentially with `mme_next.py` on the generated sensory object;
+spoken objects arrive as acoustic passages, not fixed slices.
+
 ## Verify after installation
 
 From `music-for-machine-ears/`:
 
 ```bash
-python -m unittest tests/test_experimental_features.py -v
+python -m unittest discover -s tests -v
 ```
 
-Both tests should pass. If they do not, keep the prior working version available rather than replacing it in place.
+All tests should pass (the faster-whisper ground-truth fixtures skip
+where their private audio or the package is unavailable). If they do
+not, keep the prior working version available rather than replacing
+it in place.

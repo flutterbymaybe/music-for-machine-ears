@@ -1,3 +1,51 @@
+# Sage build notes — 1.5.0-sage.4 (spoken word)
+
+Provenance for the 1.5 pass: design by Erin (boundaries) and Tamsin
+(design notes + two bench reviews, `MME_1.5_Tamsin_Review.md` and
+`MME_v2_Tamsin_Review.md` in the raccoon-lab handoffs), implementation
+by GN001/Muse Code in Erin's local workspace. Full spec:
+`SPOKEN_WORD_SPEC_v0.1.md`; deltas: `MODIFICATIONS.md`.
+
+## New in this pass (1.5)
+
+### Spoken-word channel (`--mode speech`)
+
+- a `spoken_word` container beside `vocals`, never inside it and never
+  gated by the 1.4 singing detector; acoustic analysis proceeds when
+  transcription is disabled, unavailable, or failed (typed state:
+  disabled / unavailable / failed / completed)
+- 50 ms frames on the recording's own clock: YIN-style pitch with
+  voicing gaps left null, RMS intensity, measured pauses as events;
+  methods, thresholds, 90 ms window look-ahead, and ASR configuration
+  recorded in the block (estimates, inspectable — not "un-spun")
+- faster-whisper words retained with aligned start/end/probability,
+  qualified per word (accepted / uncertain_* / contradiction_silence /
+  invalid_timing; candidates kept separately), released into passages
+  by estimated completion with original starts preserved; a word over
+  exact digital silence is never delivered as text
+- passages grouped on measured gaps (min 8 s / target 20 s / max 40 s,
+  documented short-tail exception); a crossing pause stays one event
+  and is revealed by observed extent only; passage text is built from
+  released words only
+- compact listening surface: released words, smoothed pitch turns,
+  ratio-based intensity turns, voiced runs clipped to passage/recording
+  (short dropouts merged), observed pauses, passage-local diagnostics
+  (no future text or counts); full frame arrays remain in the canonical
+  record. Nobody encodes "wistful" as a floating-point number
+- `--initial-prompt` exists, is recorded, and is off by default:
+  on the real fixture it fixed one proper noun and dropped words
+  elsewhere (345 -> 330 accepted)
+- non-WAV input decodes via PyAV when ffmpeg is absent
+
+Validation: synthetic pitch/pause/amplitude/no-leak regressions,
+Tamsin's independent suites (12/12, 9/9), and one real private reading
+(Erin, Pride and Prejudice excerpt, 143 s: 347 accepted words, 43
+pauses, 7 passages, intensity confetti tuned 975 -> 306 turns).
+Outstanding: the two-readings experiment on real speech, and timbre /
+voice quality, which this channel deliberately does not claim.
+
+---
+
 # Sage build notes — 1.4.0-sage.1
 
 This is the fourth grounded expansion of the Sage experimental MME branch.

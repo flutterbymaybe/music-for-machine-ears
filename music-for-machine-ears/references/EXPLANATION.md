@@ -199,6 +199,23 @@ If execution stops after a slice has been emitted but before its note is stored,
 
 Sequential mode requires a writable filesystem that persists between the script calls in that listening session. If the environment cannot preserve files even between calls, full-object mode is the fallback.
 
+### Spoken word (Sage 1.5, separate from the music path)
+
+For a person reading aloud or speaking, `--mode speech` adds a
+`spoken_word` block on the recording's own timeline: 50 ms pitch
+frames (unvoiced gaps left null), RMS intensity, measured pauses, and
+retained whisper word timing attached by time. Delivery is in passages
+cut on acoustic gaps rather than fixed slices, and each passage carries
+a compact surface — released words, smoothed pitch and intensity
+turns, voiced runs, observed pauses, and local transcription status —
+while full frame arrays remain in the canonical record. Words are a
+transcription estimate, pitch and pauses are acoustic estimates, and
+interpretation is the listener's; the block records its methods,
+settings, and the bounded 90 ms window look-ahead so a wrong-looking
+value can be traced back. The spoken path is never gated by the music
+vocal detector and survives transcription failure. Design and measured
+validation: `SPOKEN_WORD_SPEC_v0.1.md` and `SAGE_BUILD_NOTES.md`.
+
 ## What MME does not hear
 
 Several important aspects of human music perception are currently absent rather than merely noisy:

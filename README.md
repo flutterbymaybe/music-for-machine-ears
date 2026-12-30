@@ -48,6 +48,8 @@ MME turns a `.wav` file into a sensory representation a text-based AI can move t
 
 It extracts a handful of musical signals directly from the audio: energy, brightness, spectral change, onset activity, rhythm, harmonic color, salient periodic-pitch contour, causal local-pulse movement, stereo-space cues when available, and salient moments over time.
 
+This Sage experimental branch adds causal recurrence, a gated vocal/lyric channel, and a distinct spoken-word path (`--mode speech`) for a person reading or speaking — pitch, intensity, pauses, and word timing delivered with the words. See `music-for-machine-ears/MODIFICATIONS.md` and `music-for-machine-ears/SPOKEN_WORD_SPEC_v0.1.md`. Private recordings belong outside any public repository.
+
 These aren’t labels telling the AI what the song is supposed to feel like. MME doesn’t hand it *sad*, *dreamy*, *aggressive*, or *uplifting* and call that listening.
 
 It gives the listener the underlying movement and lets the impression emerge from there.

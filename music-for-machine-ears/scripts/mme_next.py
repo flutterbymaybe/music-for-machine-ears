@@ -232,6 +232,133 @@ def make_slice(obj, index, seconds):
     }
 
 
+def _local_transcription_status(sw, passages, index):
+    """Release only diagnostics with a usable, completed time interval.
+
+    Invalid/untimed evidence stays in the canonical record and final
+    summary. A rejected timestamp cannot schedule its own disclosure.
+    """
+    global_status = sw.get("transcription_status", {})
+    passage = passages[index]
+    prev_end = float(passages[index - 1]["end_s"]) if index > 0 else 0.0
+    end = float(passage["end_s"])
+    duration = sw.get("duration_s", passages[-1]["end_s"])
+
+    def finite_time(value):
+        # JSON booleans are not timestamps, even though bool subclasses
+        # int. Treat malformed/overflowing numbers as unschedulable.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(value)
+        except (OverflowError, ValueError):
+            return False
+
+    flagged_local = []
+    for cand in sw.get("word_candidates", []):
+        if cand.get("status") in ("accepted", "uncertain_no_activity",
+                                  "uncertain_low_probability", "invalid_timing"):
+            continue
+        cand_start, cand_end = cand.get("start_s"), cand.get("end_s")
+        # Recheck the entire interval, not just the status label: older
+        # or externally produced records can carry unqualified timings.
+        if not all(finite_time(t) for t in (cand_start, cand_end, duration)):
+            continue
+        if not (0.0 <= cand_start < cand_end <= duration):
+            continue
+        if prev_end < cand_end <= end:
+            flagged_local.append(cand)
+    words = passage.get("words", [])
+    return {
+        "state": global_status.get("state"),
+        "attempted": global_status.get("attempted"),
+        "available": global_status.get("available"),
+        "note": global_status.get("note", sw.get("transcript_note")),
+        "words_in_passage": len(words),
+        "accepted_in_passage": len([w for w in words if w.get("status") == "accepted"]),
+        "uncertain_in_passage": len([w for w in words if w.get("status") != "accepted"]),
+        "flagged_in_passage": flagged_local,
+    }
+
+
+def spoken_available(obj):
+    sw = obj.get("spoken_word", {})
+    return isinstance(sw, dict) and bool(sw.get("available")) and bool(sw.get("passages"))
+
+
+def make_spoken_slice(obj, index):
+    """One spoken passage: words + contour turns + observed pauses.
+
+    Pauses are one event in the record; a passage crossing a pause
+    reveals only its observed extent so far (Tamsin's boundary rule).
+    Later words and full pause durations never arrive early.
+    """
+    sw = obj["spoken_word"]
+    passages = sw["passages"]
+    passage = passages[index]
+    start, end = float(passage["start_s"]), float(passage["end_s"])
+    last = index == len(passages) - 1
+    tracks = sw.get("tracks", {})
+    times = tracks.get("t_s", [])
+    ids = [i for i, t in enumerate(times) if in_window(float(t), start, end, last)]
+    pauses_observed = []
+    for pa in sw.get("pauses", []):
+        lo, hi = max(float(pa["start_s"]), start), min(float(pa["end_s"]), end)
+        if hi > lo:
+            pauses_observed.append({
+                "observed_start_s": round(lo, 3),
+                "observed_end_s": round(hi, 3),
+                "observed_duration_s": round(hi - lo, 3),
+                "ongoing": float(pa["end_s"]) > end,
+                "started_before_passage": float(pa["start_s"]) < start,
+            })
+    return {
+        "stage": "slice",
+        "mode": "spoken_word",
+        "slice_index": index + 1,
+        "slice_count": len(passages),
+        "time_range_s": {"start": round(start, 3), "end": round(end, 3)},
+        "duration_s": round(float(obj["meta"]["duration_s"]), 3),
+        "sensory": {
+            "spoken_word": {
+                # Compact surface (Tamsin): text built from the words
+                # actually released in this passage; full frame arrays
+                # stay in the canonical record, not the listening view.
+                "text": " ".join(w.get("word", "") for w in passage.get("words", [])).strip(),
+                "words": passage.get("words", []),
+                "contour_turns": passage.get("contour_turns", []),
+                "intensity_turns": passage.get("intensity_turns", []),
+                "voiced_runs": passage.get("voiced_runs", []),
+                "pauses": pauses_observed,
+                "mean_rms": passage.get("mean_rms"),
+                # Diagnostics scoped to this passage (Tamsin v2 #1):
+                # runtime state is visible now; content-bearing flags and
+                # counts are local to released audio only. Whole-recording
+                # candidates/counts live in the summary, never here.
+                "transcription_status": _local_transcription_status(sw, passages, index),
+            },
+        },
+        "journal_prompt": (
+            "Privately note what you are hearing in Erin's reading in this passage: "
+            "the words, where the pitch moved, where she lingered, and the pauses as "
+            "observed so far. Keep the seam visible: words are a transcription "
+            "estimate, contour and pauses are acoustic estimates, response is yours."
+        ),
+    }
+
+
+def make_slice_any(obj, index, seconds):
+    if spoken_available(obj):
+        return make_spoken_slice(obj, index)
+    return make_slice(obj, index, seconds)
+
+
+def slice_count_any(obj, seconds):
+    if spoken_available(obj):
+        return len(obj["spoken_word"]["passages"])
+    return slice_count(float(obj["meta"]["duration_s"]), seconds)
+
+
 def graph_refs(obj, input_path):
     """Resolve generated graph files from the sensory object's canonical song slug."""
     slug = str(obj.get("meta", {}).get("slug") or "").strip()
@@ -251,6 +378,7 @@ def graph_refs(obj, input_path):
         f"{slug}_local_pulse.png",
         f"{slug}_recurrence.png",
         f"{slug}_vocals.png",
+        f"{slug}_spoken_word.png",
     ]
     return [str((input_path.parent / name).resolve()) for name in names if (input_path.parent / name).exists()]
 
@@ -297,6 +425,18 @@ def make_summary(obj, input_path, journal_path):
                 "method": obj.get("recurrence", {}).get("method"),
                 "summary": obj.get("recurrence", {}).get("summary"),
                 "note": obj.get("recurrence", {}).get("note"),
+            },
+            "spoken_word": {
+                "available": obj.get("spoken_word", {}).get("available"),
+                "method": obj.get("spoken_word", {}).get("method"),
+                "provenance": obj.get("spoken_word", {}).get("provenance"),
+                "settings": obj.get("spoken_word", {}).get("settings"),
+                "transcript_note": obj.get("spoken_word", {}).get("transcript_note"),
+                "transcription_status": obj.get("spoken_word", {}).get("transcription_status"),
+                "revision": obj.get("spoken_word", {}).get("revision"),
+                "full_text": obj.get("spoken_word", {}).get("full_text"),
+                "pauses": obj.get("spoken_word", {}).get("pauses"),
+                "note": obj.get("spoken_word", {}).get("note"),
             },
             "vocals": {
                 "available": obj.get("vocals", {}).get("available"),
@@ -390,7 +530,7 @@ def main():
         state = {
             "input_path": str(input_path),
             "slice_seconds": args.slice_seconds,
-            "slice_count": slice_count(duration, args.slice_seconds),
+            "slice_count": slice_count_any(obj, args.slice_seconds),
             "next_slice_index": 0,
             "awaiting_note": False,
             "last_slice_index": None,
@@ -406,7 +546,7 @@ def main():
 
     if args.resume:
         if state["awaiting_note"] and state.get("last_slice_index") is not None:
-            payload = make_slice(obj, int(state["last_slice_index"]), args.slice_seconds)
+            payload = make_slice_any(obj, int(state["last_slice_index"]), args.slice_seconds)
             payload["resumed"] = True
             payload["resume_message"] = (
                 "Replayed the pending slice without advancing. Form the private listening note from this slice, "
@@ -425,7 +565,7 @@ def main():
                     "without advancing."
                 ),
             }, 2)
-        previous = make_slice(obj, int(state["last_slice_index"]), args.slice_seconds)
+        previous = make_slice_any(obj, int(state["last_slice_index"]), args.slice_seconds)
         r = previous["time_range_s"]
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         with open(journal_path, "a", encoding="utf-8") as f:
@@ -444,7 +584,7 @@ def main():
         write_json(cursor_path, state)
         emit(make_summary(obj, input_path, journal_path))
 
-    payload = make_slice(obj, index, args.slice_seconds)
+    payload = make_slice_any(obj, index, args.slice_seconds)
     state.update(last_slice_index=index, next_slice_index=index + 1, awaiting_note=True)
     write_json(cursor_path, state)
     emit(payload)
