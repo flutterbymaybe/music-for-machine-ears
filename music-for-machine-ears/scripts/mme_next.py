@@ -233,18 +233,40 @@ def make_slice(obj, index, seconds):
 
 
 def _local_transcription_status(sw, passages, index):
-    """Passage-local diagnostics: no future text, timestamps, or counts."""
+    """Release only diagnostics with a usable, completed time interval.
+
+    Invalid/untimed evidence stays in the canonical record and final
+    summary. A rejected timestamp cannot schedule its own disclosure.
+    """
     global_status = sw.get("transcription_status", {})
     passage = passages[index]
     prev_end = float(passages[index - 1]["end_s"]) if index > 0 else 0.0
     end = float(passage["end_s"])
+    duration = sw.get("duration_s", passages[-1]["end_s"])
+
+    def finite_time(value):
+        # JSON booleans are not timestamps, even though bool subclasses
+        # int. Treat malformed/overflowing numbers as unschedulable.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(value)
+        except (OverflowError, ValueError):
+            return False
+
     flagged_local = []
     for cand in sw.get("word_candidates", []):
         if cand.get("status") in ("accepted", "uncertain_no_activity",
-                                  "uncertain_low_probability"):
+                                  "uncertain_low_probability", "invalid_timing"):
             continue
-        cand_end = cand.get("end_s")
-        if isinstance(cand_end, (int, float)) and prev_end < float(cand_end) <= end:
+        cand_start, cand_end = cand.get("start_s"), cand.get("end_s")
+        # Recheck the entire interval, not just the status label: older
+        # or externally produced records can carry unqualified timings.
+        if not all(finite_time(t) for t in (cand_start, cand_end, duration)):
+            continue
+        if not (0.0 <= cand_start < cand_end <= duration):
+            continue
+        if prev_end < cand_end <= end:
             flagged_local.append(cand)
     words = passage.get("words", [])
     return {

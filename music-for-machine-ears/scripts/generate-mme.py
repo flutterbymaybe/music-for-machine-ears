@@ -1517,30 +1517,53 @@ def spoken_build_passages(pauses, duration_s, max_s=None, min_gap_s=None):
 
 
 def spoken_contour_turns(times, midi, voiced, start_s, end_s):
-    """Reduce a passage contour to turns >= SPOKEN_CONTOUR_TURN_SEMITONES."""
-    raw_pts = [(t, m) for t, m, v in zip(times, midi, voiced)
-               if v and m is not None and start_s <= t < end_s]
-    if not raw_pts:
-        return []
-    # Median-smooth pitch over neighbouring voiced points (5) so tracker
-    # jitter does not mint turns; genuine rises/falls survive smoothing.
-    mvals = [m for _, m in raw_pts]
-    pts = [(raw_pts[i][0], float(np.median(mvals[max(0, i - 2):i + 3])))
-           for i in range(len(raw_pts))]
-    kept = [pts[0]]
-    for t, m in pts[1:]:
-        if abs(m - kept[-1][1]) >= SPOKEN_CONTOUR_TURN_SEMITONES:
-            kept.append((t, m))
-    if kept[-1] != pts[-1]:
-        kept.append(pts[-1])
+    """Reduce pitch within separate voiced runs, never across a gap.
+
+    Each run gets its own median smoothing, endpoint anchors and
+    passage-local run_index. A null/unvoiced/nonfinite frame ends a run;
+    so does a missing timestamp step (>1.5 times the configured hop).
+    Consumers must not connect points with different run_index values.
+    """
+    runs, run = [], []
+    max_step_s = 1.5 * SPOKEN_FRAME_S
+    for t, m, v in zip(times, midi, voiced):
+        if not (start_s <= t < end_s):
+            continue
+        if not v or m is None or not math.isfinite(m):
+            if run:
+                runs.append(run)
+                run = []
+            continue
+        # Do not make distant samples neighbours if an input track omits
+        # its explicit null frames. Normal hop rounding stays tolerated.
+        if run and (t <= run[-1][0] or t - run[-1][0] > max_step_s + 1e-9):
+            runs.append(run)
+            run = []
+        run.append((float(t), float(m)))
+    if run:
+        runs.append(run)
+
     turns = []
-    for i, (t, m) in enumerate(kept):
-        kind = "start" if i == 0 else "end" if i == len(kept) - 1 else (
-            "peak" if m >= kept[i - 1][1] and m >= kept[i + 1][1] else
-            "valley" if m <= kept[i - 1][1] and m <= kept[i + 1][1] else "point")
-        turns.append({"t_s": round(float(t), 3),
-                      "pitch_hz": round(float(440.0 * 2 ** ((m - 69.0) / 12.0)), 2),
-                      "pitch_midi": round(float(m), 2), "kind": kind})
+    for run_index, raw_pts in enumerate(runs):
+        # Keep the existing five-point jitter filter, but restrict its
+        # support to this run. Endpoints are anchored separately per run.
+        mvals = [m for _, m in raw_pts]
+        pts = [(raw_pts[i][0], float(np.median(mvals[max(0, i - 2):i + 3])))
+               for i in range(len(raw_pts))]
+        kept = [pts[0]]
+        for t, m in pts[1:]:
+            if abs(m - kept[-1][1]) >= SPOKEN_CONTOUR_TURN_SEMITONES:
+                kept.append((t, m))
+        if kept[-1] != pts[-1]:
+            kept.append(pts[-1])
+        for i, (t, m) in enumerate(kept):
+            kind = "start" if i == 0 else "end" if i == len(kept) - 1 else (
+                "peak" if m >= kept[i - 1][1] and m >= kept[i + 1][1] else
+                "valley" if m <= kept[i - 1][1] and m <= kept[i + 1][1] else "point")
+            turns.append({"t_s": round(t, 3),
+                          "pitch_hz": round(float(440.0 * 2 ** ((m - 69.0) / 12.0)), 2),
+                          "pitch_midi": round(m, 2), "kind": kind,
+                          "run_index": run_index})
     return turns
 
 
@@ -1608,6 +1631,9 @@ def analyze_spoken_word(y, sr, duration_s, enabled=True, transcribe=True, initia
         "passage_target_s": SPOKEN_PASSAGE_TARGET_S,
         "passage_min_gap_s": SPOKEN_PASSAGE_MIN_GAP_S,
         "contour_turn_semitones": SPOKEN_CONTOUR_TURN_SEMITONES,
+        "contour_smoothing": "up to five adjacent frames within each unbroken voiced run",
+        "contour_max_frame_gap_s": 1.5 * SPOKEN_FRAME_S,
+        "contour_run_index": "passage-local; never connect points across different run_index values",
         "intensity_smooth_s": SPOKEN_INTENSITY_SMOOTH_S,
         "intensity_rise": SPOKEN_INTENSITY_RISE,
         "intensity_fall": SPOKEN_INTENSITY_FALL,
@@ -1616,7 +1642,7 @@ def analyze_spoken_word(y, sr, duration_s, enabled=True, transcribe=True, initia
                              "end >= its estimated end; original start preserved",
     }
     base = {
-        "revision": "1.5.0-sage.4",
+        "revision": "1.5.0-sage.5",
         "method": "YIN-style frame pitch + RMS intensity + silence pauses; "
                   "faster-whisper words attached by aligned time when available",
         "provenance": "acoustic tracks are DSP estimates; words are a learned "

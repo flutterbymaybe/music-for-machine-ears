@@ -6,6 +6,21 @@ https://github.com/v3nommy/Music-for-Machine-Ears
 It remains under Music for Machine Ears License 1.0. The original copyright,
 license, and attribution are preserved.
 
+## 1.5.0-sage.5
+
+Tamsin's boundary-fix patch, integrated (authorship: Tamsin; base
+8ce4c4a; notes in `TAMSIN_BOUNDARY_FIX_NOTES.md`, 18 new tests in
+`tests/test_spoken_boundaries.py`):
+
+- pitch smoothing is partitioned by uninterrupted voiced runs
+  (null/unvoiced/nonfinite frames and timestamp gaps break runs);
+  compact points carry a passage-local `run_index` and endpoint
+  anchors, so separate utterances are never smoothed into one contour
+- invalid/unusable candidate timing (non-numeric, boolean, nonfinite,
+  reversed, zero-length, out-of-range) is never scheduled into a
+  passage diagnostic; it stays in the canonical record and summary,
+  while runtime status remains visible immediately
+
 ## 1.5.0-sage.4
 
 Confetti fix, tuned on Erin's real reading (see config block):
