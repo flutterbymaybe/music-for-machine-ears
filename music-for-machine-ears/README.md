@@ -16,13 +16,15 @@ MME requires:
 - SciPy
 - Matplotlib
 
-SoundFile is recommended for robust and broader audio loading, but it is optional for ordinary compatible WAV input because MME has a built-in WAV fallback. FFmpeg is optional and is used for non-WAV input or WAV repair when needed.
+SoundFile is recommended for robust and broader audio loading, but it is optional for ordinary compatible WAV input because MME has a built-in WAV fallback. FFmpeg is optional and is used for non-WAV input or WAV repair when needed; when it is absent, non-WAV input can decode via PyAV (installed with the optional faster-whisper package).
 
 Install the Python dependencies with:
 
 ```bash
 python -m pip install numpy scipy matplotlib soundfile
 ```
+
+Optional, for the vocal channel (1.4) and spoken word (1.5): `python -m pip install faster-whisper`. Both channels degrade gracefully and record why when it is missing.
 
 Use the Python 3 command appropriate to your environment, such as `python3`, `python`, or `py -3`.
 
@@ -40,13 +42,22 @@ MME gives each song one canonical filesystem-safe slug, stored as `meta.slug`, a
 
 For example, `--title "Digital Bath" --artist "Deftones"` produces files beginning with `digital-bath-deftones_`.
 
-This experimental 1.2 branch also produces spectral-texture, broad-band-energy,
+This experimental branch (currently `1.5.0-sage.4`; see `VERSION`) also produces spectral-texture, broad-band-energy,
 structural-novelty, salient-pitch, local-pulse, and (for stereo sources) stereo-width
 graphs. It adds local dynamics, spectral texture/balance, stereo-space, harmonic
 change, unlabeled structural-change cues, a confidence-gated salient periodic-pitch
 contour, and a causal trailing-window local-pulse estimate. The pitch channel is not
 an exact melody transcript, and local pulse remains nullable when unreliable. See
 `MODIFICATIONS.md` for the exact delta from upstream MME 1.0.
+
+The Sage passes add: causal passage recurrence (1.3), an optional gated
+vocal/lyric channel (1.4), and a distinct spoken-word path (1.5,
+`--mode speech`) for a person reading or speaking — frame-level pitch
+with unvoiced gaps left null, measured pauses, retained whisper word
+timing, and passage delivery cut on acoustic gaps. Spoken design and
+thresholds live in `SPOKEN_WORD_SPEC_v0.1.md`; build history in
+`SAGE_BUILD_NOTES.md`. Private recordings and everything derived from
+them belong outside any public repository (see the repo `.gitignore`).
 
 After sequential listening finishes, the summary exposes the absolute graph paths in `global.graphs`; the agent should open those listed files before its final response.
 
@@ -58,10 +69,17 @@ music-for-machine-ears/
 ├── SKILL.md
 ├── LICENSE
 ├── VERSION
+├── MODIFICATIONS.md
+├── SAGE_BUILD_NOTES.md
+├── SPOKEN_WORD_SPEC_v0.1.md
 ├── scripts/
 │   ├── check_update.py
 │   ├── generate-mme.py
 │   └── mme_next.py
+├── tests/
+│   ├── test_experimental_features.py
+│   ├── test_vocal_channel.py
+│   └── test_spoken_word.py
 └── references/
     └── EXPLANATION.md
 ```

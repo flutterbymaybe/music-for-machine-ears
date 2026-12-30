@@ -139,6 +139,33 @@ VOCAL_GATE_MIN_HEURISTIC_AGREEMENT = 0.30
 VOCAL_ABSENT_MAX_COVERAGE = 0.03
 VOCAL_ABSENT_MAX_LOGPROB = -1.5
 
+# Spoken word (1.5) — distinct path, beside vocals, never inside it.
+# Thresholds decided in SPOKEN_WORD_SPEC_v0.1.md before code.
+# Extracted features are estimates: methods/settings are recorded in
+# every spoken_word block so a wrong-looking value can be traced back.
+SPOKEN_FRAME_S = 0.05
+SPOKEN_FMIN_HZ = 60.0
+SPOKEN_FMAX_HZ = 400.0
+SPOKEN_VOICING_RMS_RATIO = 0.02
+SPOKEN_YIN_THRESHOLD = 0.15
+SPOKEN_SILENCE_RMS_RATIO = 0.03
+SPOKEN_PAUSE_MIN_S = 0.35
+SPOKEN_PASSAGE_MAX_S = 40.0
+SPOKEN_PASSAGE_MIN_S = 8.0
+SPOKEN_PASSAGE_TARGET_S = 20.0
+SPOKEN_PASSAGE_MIN_GAP_S = 0.6
+SPOKEN_CONTOUR_TURN_SEMITONES = 0.5
+SPOKEN_YIN_FALLBACK = 0.35
+SPOKEN_WINDOW_S = 0.09
+# Intensity reduction tuned on Erin's real Pride and Prejudice reading:
+# 5-frame median at 1.25/0.8 gave 975 turns over 143 s (confetti);
+# 0.55 s median at 1.4/0.7 with a 0.3 s minimum gap gave 306, with the
+# deliberate swells preserved. See MODIFICATIONS 1.5.0-sage.4.
+SPOKEN_INTENSITY_SMOOTH_S = 0.55
+SPOKEN_INTENSITY_RISE = 1.4
+SPOKEN_INTENSITY_FALL = 0.7
+SPOKEN_INTENSITY_MIN_GAP_S = 0.3
+
 NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
 MAJOR_KEY_NAMES = ["C","Db","D","Eb","E","F","F#","G","Ab","A","Bb","B"]
 MINOR_KEY_NAMES = ["C","C#","D","Eb","E","F","F#","G","G#","A","Bb","B"]
@@ -182,10 +209,33 @@ def tier_brightness(hz, thresh):
         return "moderate"
     return "bright"
 
+def _av_to_temp_wav(path, mono=True):
+    """Decode non-WAV audio to temp WAV via PyAV when ffmpeg is absent."""
+    import av
+    from scipy.io import wavfile as _wavfile
+    container = av.open(path)
+    stream = container.streams.audio[0]
+    channels = 1 if mono else max(1, int(stream.codec_context.channels or 1))
+    layout = "mono" if channels == 1 else "stereo"
+    resampler = av.audio.resampler.AudioResampler(format="s16", layout=layout, rate=44100)
+    chunks = []
+    for frame in container.decode(stream):
+        for out in resampler.resample(frame):
+            chunks.append(out.to_ndarray())
+    if not chunks:
+        raise RuntimeError("PyAV decoded no audio frames")
+    y = np.concatenate([c.reshape(-1, channels) if not mono else c.reshape(-1)
+                          for c in chunks])
+    fd, tmp = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    _wavfile.write(tmp, 44100, y.astype(np.int16))
+    return tmp, lambda: os.path.exists(tmp) and os.unlink(tmp)
+
+
 def _ffmpeg_to_temp_wav(path):
     """Convert an audio file to a conventional PCM WAV via ffmpeg."""
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg is required to repair/convert this audio file but is not installed.")
+        return _av_to_temp_wav(path, mono=True)
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
@@ -205,7 +255,7 @@ def _ffmpeg_to_temp_wav(path):
 def _ffmpeg_to_temp_wav_preserve_channels(path):
     """Convert to conventional PCM WAV without forcing a mono downmix."""
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg is required to repair/convert this audio file but is not installed.")
+        return _av_to_temp_wav(path, mono=False)
     fd, tmp = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
@@ -1248,7 +1298,7 @@ def _vocal_heuristic_slices(y, sr, slice_s):
     return out
 
 
-def _vocal_whisper_pass(y16, model_name):
+def _vocal_whisper_pass(y16, model_name, initial_prompt=None):
     """Transcribe a decoded 16 kHz mono array with faster-whisper.
 
     Array input avoids the broken PyAV file path in faster-whisper 1.2.1.
@@ -1260,17 +1310,24 @@ def _vocal_whisper_pass(y16, model_name):
     segments, info = model.transcribe(
         y16, vad_filter=False, word_timestamps=True,
         condition_on_previous_text=False, beam_size=5,
+        initial_prompt=initial_prompt or None,
     )
     segs = []
     for s in segments:
-        words = [w.probability for w in (s.words or [])]
+        word_records = [{
+            "word": str(w.word).strip(),
+            "start_s": round(float(w.start), 3),
+            "end_s": round(float(w.end), 3),
+            "probability": round(float(w.probability), 3),
+        } for w in (s.words or [])]
         segs.append({
             "start": round(float(s.start), 2),
             "end": round(float(s.end), 2),
             "text": s.text.strip(),
             "avg_logprob": round(float(s.avg_logprob), 3),
             "no_speech_prob": round(float(s.no_speech_prob), 3),
-            "_word_probs": words,
+            "_word_probs": [w["probability"] for w in word_records],
+            "words": word_records,
         })
     return segs, {
         "language": info.language,
@@ -1308,6 +1365,423 @@ def _vocal_decide(duration, segs):
             or lp < VOCAL_ABSENT_MAX_LOGPROB):
         return "absent", round(float(np.clip(0.6 + 0.3 * (1 - wmean), 0, 0.95)), 2), ev
     return "uncertain", 0.5, ev
+
+
+def _yin_f0(frame, sr):
+    """YIN-style F0 for one window; None when unvoiced/ambiguous."""
+    x = np.asarray(frame, dtype=float)
+    if x.size < 64:
+        return None
+    x = x - float(np.mean(x))
+    tau_min = max(2, int(sr / SPOKEN_FMAX_HZ))
+    tau_max = min(x.size // 2, int(sr / SPOKEN_FMIN_HZ))
+    if tau_max <= tau_min:
+        return None
+    # Difference function.
+    diff = np.zeros(tau_max + 1, dtype=float)
+    for tau in range(1, tau_max + 1):
+        d = x[:-tau] - x[tau:]
+        diff[tau] = float(np.dot(d, d))
+    # Cumulative mean normalized difference.
+    cmnd = np.ones(tau_max + 1, dtype=float)
+    running = 0.0
+    for tau in range(1, tau_max + 1):
+        running += diff[tau]
+        cmnd[tau] = diff[tau] * tau / running if running > 0 else 1.0
+    tau = None
+    for cand in range(tau_min, tau_max):
+        if cmnd[cand] < SPOKEN_YIN_THRESHOLD:
+            while cand + 1 <= tau_max and cmnd[cand + 1] < cmnd[cand]:
+                cand += 1
+            tau = cand
+            break
+    if tau is None:
+        best = int(np.argmin(cmnd[tau_min:tau_max + 1])) + tau_min
+        if cmnd[best] >= SPOKEN_YIN_FALLBACK:
+            return None
+        tau = best
+    # Parabolic interpolation for a continuous estimate.
+    if 1 <= tau < tau_max:
+        a, b, c = cmnd[tau - 1], cmnd[tau], cmnd[tau + 1]
+        denom = a - 2.0 * b + c
+        if denom != 0:
+            tau = tau + 0.5 * (a - c) / denom
+    return float(sr / tau) if tau > 0 else None
+
+
+def spoken_acoustic_tracks(y, sr, duration_s):
+    """Frame-level pitch/intensity on the recording's own clock."""
+    hop = max(1, int(round(SPOKEN_FRAME_S * sr)))
+    win = max(hop, int(round(SPOKEN_WINDOW_S * sr)))
+    times, pitch_hz, pitch_midi, voiced, rms_series = [], [], [], [], []
+    peak_rms = 0.0
+    frames_rms = []
+    starts = list(range(0, max(1, len(y)), hop))
+    for start in starts:
+        seg = np.asarray(y[start:start + win], dtype=float)
+        r = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
+        frames_rms.append(r)
+        peak_rms = max(peak_rms, r)
+    for idx, start in enumerate(starts):
+        t = start / sr
+        if t > duration_s:
+            break
+        r = frames_rms[idx]
+        times.append(round(float(t), 3))
+        rms_series.append(float(r))
+        if peak_rms <= 1e-12 or r < peak_rms * SPOKEN_VOICING_RMS_RATIO:
+            pitch_hz.append(None); pitch_midi.append(None); voiced.append(False)
+            continue
+        f0 = _yin_f0(y[start:start + win], sr)
+        if f0 is None or not (SPOKEN_FMIN_HZ <= f0 <= SPOKEN_FMAX_HZ * 1.05):
+            pitch_hz.append(None); pitch_midi.append(None); voiced.append(False)
+        else:
+            pitch_hz.append(float(f0))
+            pitch_midi.append(float(69.0 + 12.0 * np.log2(f0 / 440.0)))
+            voiced.append(True)
+    return {
+        "t_s": times, "pitch_hz": pitch_hz, "pitch_midi": pitch_midi,
+        "voiced": voiced, "rms": rms_series, "peak_rms": float(peak_rms),
+    }
+
+
+def spoken_detect_pauses(tracks, duration_s=None):
+    """Silence intervals >= SPOKEN_PAUSE_MIN_S. Estimates, edges included.
+
+    Interval semantics: a run ends at the first active frame's timestamp;
+    a terminal run is clamped to the recording duration. An all-silent
+    recording is one pause spanning the whole timeline.
+    """
+    times, rms, peak = tracks["t_s"], tracks["rms"], tracks["peak_rms"]
+    if not times:
+        return []
+    duration = float(duration_s) if duration_s is not None else float(times[-1]) + SPOKEN_FRAME_S
+    if peak <= 1e-12:
+        return [{"start_s": 0.0, "end_s": round(duration, 3),
+                 "duration_s": round(duration, 3)}]
+    thresh = peak * SPOKEN_SILENCE_RMS_RATIO
+    pauses, run_start = [], None
+    for i, t in enumerate(times):
+        silent = rms[i] < thresh
+        if silent and run_start is None:
+            run_start = i
+        if not silent and run_start is not None:
+            start_s = float(times[run_start])
+            end_s = float(t)
+            if end_s - start_s >= SPOKEN_PAUSE_MIN_S:
+                pauses.append({"start_s": round(start_s, 3), "end_s": round(end_s, 3),
+                               "duration_s": round(end_s - start_s, 3)})
+            run_start = None
+    if run_start is not None:
+        start_s = float(times[run_start])
+        end_s = min(duration, float(times[-1]) + SPOKEN_FRAME_S)
+        if end_s - start_s >= SPOKEN_PAUSE_MIN_S:
+            pauses.append({"start_s": round(start_s, 3), "end_s": round(end_s, 3),
+                           "duration_s": round(end_s - start_s, 3)})
+    return pauses
+
+
+def spoken_build_passages(pauses, duration_s, max_s=None, min_gap_s=None):
+    """Group by measured gaps: min/target/max policy, no confetti.
+
+    Prefer the eligible gap nearest the target length inside
+    [start+min, start+max]; otherwise end at max (or the recording end).
+    Passage cuts mint no acoustic events; pauses stay independent.
+    """
+    max_s = SPOKEN_PASSAGE_MAX_S if max_s is None else float(max_s)
+    min_gap_s = SPOKEN_PASSAGE_MIN_GAP_S if min_gap_s is None else float(min_gap_s)
+    duration_s = float(duration_s)
+    gap_mids = sorted(
+        round((p["start_s"] + p["end_s"]) / 2.0, 3)
+        for p in pauses if p["duration_s"] >= min_gap_s)
+    passages, start = [], 0.0
+    while start < duration_s - 1e-9:
+        if duration_s - start <= max_s:
+            end = duration_s
+        else:
+            window = [m for m in gap_mids
+                      if start + SPOKEN_PASSAGE_MIN_S <= m <= start + max_s]
+            if window:
+                target = start + SPOKEN_PASSAGE_TARGET_S
+                end = min(window, key=lambda m: abs(m - target))
+            else:
+                end = start + max_s
+        passages.append({"index": len(passages), "start_s": round(start, 3),
+                         "end_s": round(float(end), 3)})
+        start = float(end)
+    # Documented exception: the minimum is a preference for selected
+    # cuts, not a guarantee for a final tail (a 41 s recording is 40 + 1).
+    for i, p in enumerate(passages):
+        p["index"] = i
+    return passages
+
+
+def spoken_contour_turns(times, midi, voiced, start_s, end_s):
+    """Reduce a passage contour to turns >= SPOKEN_CONTOUR_TURN_SEMITONES."""
+    raw_pts = [(t, m) for t, m, v in zip(times, midi, voiced)
+               if v and m is not None and start_s <= t < end_s]
+    if not raw_pts:
+        return []
+    # Median-smooth pitch over neighbouring voiced points (5) so tracker
+    # jitter does not mint turns; genuine rises/falls survive smoothing.
+    mvals = [m for _, m in raw_pts]
+    pts = [(raw_pts[i][0], float(np.median(mvals[max(0, i - 2):i + 3])))
+           for i in range(len(raw_pts))]
+    kept = [pts[0]]
+    for t, m in pts[1:]:
+        if abs(m - kept[-1][1]) >= SPOKEN_CONTOUR_TURN_SEMITONES:
+            kept.append((t, m))
+    if kept[-1] != pts[-1]:
+        kept.append(pts[-1])
+    turns = []
+    for i, (t, m) in enumerate(kept):
+        kind = "start" if i == 0 else "end" if i == len(kept) - 1 else (
+            "peak" if m >= kept[i - 1][1] and m >= kept[i + 1][1] else
+            "valley" if m <= kept[i - 1][1] and m <= kept[i + 1][1] else "point")
+        turns.append({"t_s": round(float(t), 3),
+                      "pitch_hz": round(float(440.0 * 2 ** ((m - 69.0) / 12.0)), 2),
+                      "pitch_midi": round(float(m), 2), "kind": kind})
+    return turns
+
+
+def spoken_intensity_turns(times, rms, start_s, end_s):
+    """Compact time-ordered intensity movement for a passage.
+
+    Ratio-based reduction (>=25% rise / >=20% fall from the last kept
+    point), so an amplitude-scaled copy keeps the same turns. Includes
+    unvoiced material; units are RMS (relative, not calibrated loudness).
+    """
+    raw = [(float(t), float(r)) for t, r in zip(times, rms)
+           if start_s <= t < end_s]
+    if not raw:
+        return []
+    # Median-smooth over SPOKEN_INTENSITY_SMOOTH_S first: real voices
+    # wobble frame to frame, and unsmoothed RMS made hundreds of fake
+    # turns on Erin's Pride and Prejudice reading (measured: 264 in 20 s
+    # at the original 250 ms / 1.25x rule; tuning in the config block).
+    half = SPOKEN_INTENSITY_SMOOTH_S / 2.0
+    smoothed = []
+    for i, (t, _r) in enumerate(raw):
+        window = [r2 for t2, r2 in raw if abs(t2 - t) <= half]
+        smoothed.append(float(np.median(window)))
+    pts = [(raw[i][0], smoothed[i]) for i in range(len(raw))]
+    kept = [pts[0]]
+    for t, r in pts[1:]:
+        last_t, last_r = kept[-1]
+        if t - last_t < SPOKEN_INTENSITY_MIN_GAP_S:
+            continue
+        if (last_r > 1e-12 and (r >= last_r * SPOKEN_INTENSITY_RISE
+                                or r <= last_r * SPOKEN_INTENSITY_FALL)) \
+                or (last_r <= 1e-12 and r > 1e-9):
+            kept.append((t, r))
+    if kept[-1] != pts[-1]:
+        kept.append(pts[-1])
+    out = []
+    for i, (t, r) in enumerate(kept):
+        kind = "start" if i == 0 else "end" if i == len(kept) - 1 else (
+            "peak" if r >= kept[i - 1][1] and r >= kept[i + 1][1] else
+            "valley" if r <= kept[i - 1][1] and r <= kept[i + 1][1] else "point")
+        out.append({"t_s": round(t, 3), "rms": round(r, 6), "kind": kind})
+    return out
+
+
+def analyze_spoken_word(y, sr, duration_s, enabled=True, transcribe=True, initial_prompt=""):
+    """Spoken-word container: acoustic tracks + attached estimated words.
+
+    Independent of the 1.4 singing gate. Acoustic analysis proceeds even
+    when transcription is unavailable; words never own acoustic bounds.
+    """
+    settings = {
+        "frame_s": SPOKEN_FRAME_S, "window_s": SPOKEN_WINDOW_S,
+        "timestamp_convention": "frame timestamp is its window start; "
+                                "window support extends window_s beyond it "
+                                "(bounded offline look-ahead, disclosed)",
+        "fmin_hz": SPOKEN_FMIN_HZ,
+        "fmax_hz": SPOKEN_FMAX_HZ, "voicing_rms_ratio": SPOKEN_VOICING_RMS_RATIO,
+        "yin_threshold": SPOKEN_YIN_THRESHOLD,
+        "yin_fallback_threshold": SPOKEN_YIN_FALLBACK,
+        "asr_model": VOCAL_MODEL, "asr_runtime": "faster-whisper CPU int8 when available",
+        "asr_initial_prompt": initial_prompt or None,
+        "silence_rms_ratio": SPOKEN_SILENCE_RMS_RATIO,
+        "pause_min_s": SPOKEN_PAUSE_MIN_S, "passage_max_s": SPOKEN_PASSAGE_MAX_S,
+        "passage_min_s": SPOKEN_PASSAGE_MIN_S,
+        "passage_target_s": SPOKEN_PASSAGE_TARGET_S,
+        "passage_min_gap_s": SPOKEN_PASSAGE_MIN_GAP_S,
+        "contour_turn_semitones": SPOKEN_CONTOUR_TURN_SEMITONES,
+        "intensity_smooth_s": SPOKEN_INTENSITY_SMOOTH_S,
+        "intensity_rise": SPOKEN_INTENSITY_RISE,
+        "intensity_fall": SPOKEN_INTENSITY_FALL,
+        "intensity_min_gap_s": SPOKEN_INTENSITY_MIN_GAP_S,
+        "word_release_rule": "a word is released in the first passage whose "
+                             "end >= its estimated end; original start preserved",
+    }
+    base = {
+        "revision": "1.5.0-sage.4",
+        "method": "YIN-style frame pitch + RMS intensity + silence pauses; "
+                  "faster-whisper words attached by aligned time when available",
+        "provenance": "acoustic tracks are DSP estimates; words are a learned "
+                      "transcription estimate; interpretation is the listener's",
+        "settings": settings,
+    }
+    if not enabled:
+        return {**base, "available": False,
+                "reason": "not speech mode (--mode music); spoken analysis not run",
+                "pauses": [], "passages": [], "words": [], "word_candidates": [],
+                "full_text": ""}
+    tracks = spoken_acoustic_tracks(y, sr, duration_s)
+    pauses = spoken_detect_pauses(tracks, duration_s)
+    passages = spoken_build_passages(pauses, duration_s)
+    candidates, transcript_note = [], "transcription not attempted"
+    transcript_state = "disabled" if not transcribe else "unavailable"
+    if transcribe:
+        try:
+            import faster_whisper  # noqa: F401
+        except Exception as exc:
+            transcript_note = f"transcription unavailable: {str(exc)[:160]}"
+            transcript_state = "unavailable"
+        else:
+            try:
+                if sr == VOCAL_TARGET_SR:
+                    y16 = y.astype(np.float32)
+                else:
+                    g = math.gcd(int(sr), VOCAL_TARGET_SR)
+                    y16 = signal.resample_poly(y, VOCAL_TARGET_SR // g, int(sr) // g).astype(np.float32)
+                segs, _info = _vocal_whisper_pass(y16, VOCAL_MODEL, initial_prompt=initial_prompt)
+                for s in segs:
+                    for w in s.get("words", []):
+                        candidates.append({"word": w["word"], "start_s": w["start_s"],
+                                           "end_s": w["end_s"], "probability": w["probability"]})
+                transcript_note = "faster-whisper word records retained with timing"
+                transcript_state = "completed"
+            except Exception as exc:
+                transcript_note = f"transcription failed: {str(exc)[:160]}"
+                transcript_state = "failed"
+    # Speech-specific qualification (not the singing gate): candidates are
+    # retained as evidence; accepted words are those with valid timing and
+    # some supporting acoustic activity. A word claimed over exact silence
+    # is a contradiction, flagged and kept out of listening text. Pitch
+    # absence alone never rejects (unvoiced consonants are real speech).
+    silence_thresh = tracks["peak_rms"] * SPOKEN_SILENCE_RMS_RATIO
+    times = tracks["t_s"]
+    def _qualify(w):
+        out = dict(w)
+        valid = (isinstance(w.get("start_s"), (int, float))
+                 and isinstance(w.get("end_s"), (int, float))
+                 and 0.0 <= w["start_s"] < w["end_s"] <= float(duration_s) + 1e-6)
+        if not valid:
+            out["status"] = "invalid_timing"
+            return out
+        # Support by interval overlap: a frame covers
+        # [t, t + window_s], so a short word between frame starts still
+        # has evidence. No overlapping frame: inspect the samples in the
+        # word's own interval. Absent support is unknown, not confirmation.
+        seg_rms = [tracks["rms"][i] for i, t in enumerate(times)
+                   if float(t) < w["end_s"] and float(t) + SPOKEN_WINDOW_S > w["start_s"]]
+        if seg_rms:
+            support = float(max(seg_rms))
+        else:
+            s0 = max(0, int(w["start_s"] * sr)); s1 = min(len(y), int(w["end_s"] * sr))
+            samples = np.asarray(y[s0:s1], dtype=float) if s1 > s0 else np.array([])
+            support = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+            out["support_source"] = "waveform_samples"
+        out["support_max_rms"] = round(support, 6)
+        if support <= silence_thresh and tracks["peak_rms"] <= 1e-12:
+            out["status"] = "contradiction_silence"
+        elif support <= silence_thresh:
+            out["status"] = "uncertain_no_activity"
+        elif float(w.get("probability", 0.0)) < 0.35:
+            out["status"] = "uncertain_low_probability"
+        else:
+            out["status"] = "accepted"
+        return out
+    candidates = [_qualify(w) for w in candidates]
+    words = [w for w in candidates if w["status"] in
+             ("accepted", "uncertain_no_activity", "uncertain_low_probability")]
+    # Release by estimated completion: first passage whose end >= word end.
+    released_ids = set()
+    for p in passages:
+        pwords = []
+        for w in words:
+            if id(w) in released_ids:
+                continue
+            if float(w["end_s"]) <= float(p["end_s"]) or p is passages[-1]:
+                pwords.append(w); released_ids.add(id(w))
+        rel = [tracks["rms"][i] for i, t in enumerate(times)
+               if p["start_s"] <= t < p["end_s"]]
+        p["words"] = pwords
+        p["text"] = " ".join(w["word"] for w in pwords).strip()
+        p["contour_turns"] = spoken_contour_turns(
+            times, tracks["pitch_midi"], tracks["voiced"],
+            p["start_s"], p["end_s"])
+        p["intensity_turns"] = spoken_intensity_turns(
+            times, tracks["rms"], p["start_s"], p["end_s"])
+        # Voiced runs with break markers: compact surface that cannot
+        # imply continuous voicing across an unvoiced gap.
+        runs, run = [], None
+        for i, t in enumerate(times):
+            if not (p["start_s"] <= t < p["end_s"]):
+                continue
+            if tracks["voiced"][i]:
+                if run is None:
+                    run = {"start_s": round(float(t), 3), "end_s": round(float(t), 3),
+                           "_midi": [], "_rms": []}
+                # Observed extent only: never past passage or recording.
+                run["end_s"] = round(min(float(t) + SPOKEN_FRAME_S,
+                                          float(p["end_s"]), float(duration_s)), 3)
+                if tracks["pitch_midi"][i] is not None:
+                    run["_midi"].append(tracks["pitch_midi"][i])
+                run["_rms"].append(tracks["rms"][i])
+            elif run is not None:
+                runs.append(run); run = None
+        if run is not None:
+            runs.append(run)
+        # Merge dropouts <= 0.10 s: a frame or two of tracker dropout is
+        # gravel, not a break. Real gaps (>0.10 s) stay breaks.
+        merged = []
+        for r in runs:
+            if merged and r["start_s"] - merged[-1]["end_s"] <= 0.10:
+                merged[-1]["end_s"] = r["end_s"]
+                merged[-1]["_midi"].extend(r["_midi"])
+                merged[-1]["_rms"].extend(r["_rms"])
+            else:
+                merged.append(r)
+        runs = merged
+        p["voiced_runs"] = [{
+            "start_s": r["start_s"], "end_s": r["end_s"],
+            "pitch_midi_mean": round(float(np.mean(r["_midi"])), 2) if r["_midi"] else None,
+            "pitch_midi_start": round(float(r["_midi"][0]), 2) if r["_midi"] else None,
+            "pitch_midi_end": round(float(r["_midi"][-1]), 2) if r["_midi"] else None,
+            "mean_rms": round(float(np.mean(r["_rms"])), 6) if r["_rms"] else 0.0,
+        } for r in runs]
+        p["mean_rms"] = round(float(np.mean(rel)), 6) if rel else 0.0
+        p["pauses_within"] = [pa for pa in pauses
+                               if p["start_s"] <= pa["start_s"] < p["end_s"]]
+    transcription_status = {
+        # Typed runtime state, separate from yield (Tamsin v2 #4):
+        # completed-with-zero-words is available and empty, not absent.
+        "state": transcript_state,
+        "attempted": bool(transcribe),
+        "available": transcript_state == "completed",
+        "note": transcript_note,
+        "accepted_words": len([w for w in words if w["status"] == "accepted"]),
+        "uncertain_words": len([w for w in words if w["status"] != "accepted"]),
+        "candidates": len(candidates),
+        "flagged": [w for w in candidates if w["status"] not in
+                    ("accepted", "uncertain_no_activity", "uncertain_low_probability")],
+    }
+    return {
+        **base, "available": True, "transcript_note": transcript_note,
+        "transcription_status": transcription_status,
+        "duration_s": round(float(duration_s), 3),
+        "tracks": {"t_s": tracks["t_s"], "pitch_hz": tracks["pitch_hz"],
+                   "pitch_midi": tracks["pitch_midi"], "voiced": tracks["voiced"],
+                   "rms": [float(x) for x in tracks["rms"]]},
+        "pauses": pauses, "passages": passages, "words": words,
+        "word_candidates": candidates,
+        "full_text": " ".join(w["word"] for p in passages for w in p["words"]).strip(),
+        "note": "Pitch/pause values are acoustic estimates with settings "
+                "recorded above; unvoiced pitch is null, never interpolated.",
+    }
 
 
 def analyze_vocals(y, sr, duration_s, enabled=True):
@@ -1414,6 +1888,7 @@ def analyze_vocals(y, sr, duration_s, enabled=True):
             "avg_logprob": s["avg_logprob"],
             "no_speech_prob": s["no_speech_prob"],
             "heuristic_score": s["heuristic_score"],
+            "words": s.get("words", []),
         }
         for s in segs
     ] if presence != "absent" else []
@@ -1816,7 +2291,7 @@ def output_base_name(audio_path, title="", artist="", slug=None):
     audio_stem = os.path.splitext(os.path.basename(audio_path))[0]
     return filename_slug(audio_stem)
 
-def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=True):
+def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=True, mode="music", speech_transcribe=True, speech_initial_prompt=""):
     os.makedirs(out_dir, exist_ok=True)
     output_base = output_base_name(audio_path, title, artist, slug)
 
@@ -1910,7 +2385,17 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=Tru
     # Optional vocal/lyric channel (learned layer). Runs once here, at
     # build time, over the canonical mono waveform; degrades gracefully
     # when faster-whisper is unavailable.
-    vocals_block = analyze_vocals(y, sr, duration_s, enabled=vocals)
+    # In speech mode the music-vocal pass is skipped by default: running
+    # both would transcribe twice for no benefit (Tamsin review). The
+    # spoken path is not gated by the vocal result either way.
+    vocals_block = analyze_vocals(
+        y, sr, duration_s, enabled=vocals and mode != "speech")
+
+    # Spoken word (1.5): distinct path beside vocals. In speech mode the
+    # acoustic tracks run regardless of the singing gate or transcription.
+    spoken_block = analyze_spoken_word(
+        y, sr, duration_s, enabled=(mode == "speech"),
+        transcribe=speech_transcribe, initial_prompt=speech_initial_prompt)
 
     # Causal passage recurrence over the same 1Hz features. Each second is
     # matched only against passages separated from it by a minimum gap.
@@ -2106,6 +2591,23 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=Tru
             vocals_path = os.path.join(out_dir, f"{output_base}_vocals.png")
             plt.savefig(vocals_path, dpi=200); plt.close()
 
+    # 13) Spoken-word pitch contour (speech mode; nulls stay gaps)
+    spoken_path = None
+    if spoken_block.get("available"):
+        tr = spoken_block.get("tracks", {})
+        plot_midi = [np.nan if v is None else v for v in tr.get("pitch_midi", [])]
+        if any(np.isfinite(plot_midi)):
+            plt.figure(figsize=(12, 3))
+            plt.plot(tr.get("t_s", []), plot_midi)
+            for pa in spoken_block.get("pauses", []):
+                plt.axvspan(pa["start_s"], pa["end_s"], alpha=0.15)
+            plt.title("Spoken Word — pitch contour (shaded: measured pauses)")
+            plt.xlabel("Time (s)")
+            plt.ylabel("MIDI pitch (estimate)")
+            plt.tight_layout()
+            spoken_path = os.path.join(out_dir, f"{output_base}_spoken_word.png")
+            plt.savefig(spoken_path, dpi=200); plt.close()
+
     # ---- JSON ----
     obj = {
         "meta": {
@@ -2127,6 +2629,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=Tru
                 "confidence-gated salient pitch contour, causal trailing-window local pulse, "
                 "causal fingerprint recurrence, "
                 "optional gated vocal/lyric channel (learned transcription layer, provenance-marked), "
+                "spoken-word channel in speech mode (revision in spoken_word.revision; acoustic estimates with settings recorded), "
                 "native rhythm onset + FFT autocorr + DP beat tracking, "
                 "smooth STFT sensory chroma + separate lower/mid key-analysis chroma + key-profile correlation, "
                 "1Hz aggregation, events, 10s interpretive map."
@@ -2156,6 +2659,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=Tru
         "local_pulse": local_pulse,
         "recurrence": recurrence,
         "vocals": vocals_block,
+        "spoken_word": spoken_block,
         "melodic_contour": melodic_contour,
         "harmony": {
             "chroma_mean_12_C_to_B": [float(x) for x in chroma_mean],
@@ -2188,6 +2692,7 @@ def generate_mme(audio_path, out_dir, title="", artist="", slug=None, vocals=Tru
         "local_pulse": pulse_path,
         "recurrence": recurrence_path,
         "vocals": vocals_path,
+        "spoken_word": spoken_path,
     }
 
 if __name__ == "__main__":
@@ -2207,7 +2712,23 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip the optional vocal/lyric channel (it also degrades gracefully when faster-whisper is not installed)",
     )
+    ap.add_argument(
+        "--mode",
+        choices=["music", "speech"],
+        default="music",
+        help="speech enables the 1.5 spoken-word path beside the music channels",
+    )
+    ap.add_argument(
+        "--no-speech-transcription",
+        action="store_true",
+        help="speech mode: acoustic tracks only, do not run transcription",
+    )
+    ap.add_argument(
+        "--initial-prompt",
+        default="",
+        help="speech mode: context line priming the transcriber (e.g. book title and names); recorded in the spoken block settings",
+    )
     args = ap.parse_args()
 
-    out = generate_mme(args.audio, args.out_dir, args.title, args.artist, args.slug, vocals=not args.no_vocals)
+    out = generate_mme(args.audio, args.out_dir, args.title, args.artist, args.slug, vocals=not args.no_vocals, mode=args.mode, speech_transcribe=not args.no_speech_transcription, speech_initial_prompt=args.initial_prompt)
     print("Wrote:", out)

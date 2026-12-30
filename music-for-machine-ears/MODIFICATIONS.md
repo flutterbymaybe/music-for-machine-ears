@@ -6,6 +6,82 @@ https://github.com/v3nommy/Music-for-Machine-Ears
 It remains under Music for Machine Ears License 1.0. The original copyright,
 license, and attribution are preserved.
 
+## 1.5.0-sage.4
+
+Confetti fix, tuned on Erin's real reading (see config block):
+intensity reduction now uses a 0.55 s median with 1.4/0.7 ratio and a
+0.3 s minimum gap. Measured on the Pride and Prejudice excerpt:
+975 -> 306 intensity turns over 143 s (126 -> 40 in the first passage),
+with pitch turns and word records unchanged (347 accepted, no prompt).
+
+## 1.5.0-sage.3
+
+Real-reading pass (Erin's Pride and Prejudice excerpt, local only):
+
+- intensity turns median-smoothed (~250 ms) before the ratio rule;
+  measured on the real reading: 264 -> 126 turns in the first passage,
+  418 -> 219 in the last (still chatty; further tuning is evidence work)
+- pitch contour turns median-smoothed over voiced neighbours;
+  190 -> 110 turns in the last passage on the same reading
+- voiced runs merge tracker dropouts <= 0.10 s (70 -> 38 runs there)
+- `--initial-prompt` primes the speech transcriber and is recorded in
+  settings; on this excerpt it fixed Netherville -> Netherfield but
+  dropped words elsewhere (345 -> 330 accepted), so it stays optional
+  and off by default — an honest trade, not a free win
+- non-WAV input (e.g. .m4a) decodes via PyAV when ffmpeg is absent,
+  so phone/voice files load without a manual conversion step
+
+## 1.5.0-sage.2
+
+Fix pass on 1.5.0-sage.1 after Tamsin's v2 bench review (local):
+
+- transcription diagnostics scoped to the released passage: runtime
+  state visible immediately, future candidate text/timestamps/counts
+  deferred to their passage or the summary (whole-recording status)
+- compact intensity envelope (`intensity_turns`, ratio-based) beside
+  pitch turns, including unvoiced material; amplitude-scaled copies
+  keep the same relative turns
+- word support by interval overlap ([t, t+window]), falling back to the
+  word's own waveform samples, so a short word between frame starts
+  over exact silence is contradiction_silence, not accepted
+- transcription status is a typed state (disabled / unavailable /
+  failed / completed) separate from word yield; voiced-run ends are
+  clipped to passage and recording bounds
+- short final passage remains a documented exception to the grouping
+  minimum (preference for selected cuts, not a guarantee)
+
+## 1.5.0-sage.1
+
+Added on top of 1.4.0-sage.1 (draft, local; spec in
+`SPOKEN_WORD_SPEC_v0.1.md`, design review by Tamsin):
+
+- a distinct spoken-word path (`--mode speech`): a `spoken_word`
+  container beside `vocals`, never gated by the singing detector, whose
+  acoustic analysis proceeds even when transcription is unavailable
+- frame-level (50 ms) YIN-style pitch contour with voicing gaps left
+  null (never interpolated), RMS intensity, and measured pauses as
+  first-class events; methods and all thresholds recorded in the block
+- faster-whisper word records retained with aligned start/end/probability
+  and attached to spoken passages by time (also retained per segment in
+  the 1.4 vocal transcript); acoustic bounds never move for a word
+- passages cut on measured acoustic gaps (midpoint of gaps >= 0.6 s),
+  with a 40 s ceiling; a pause crossing a passage boundary stays one
+  event in the record and is revealed only by observed extent in
+  `mme_next.py`, so later words and full pause durations never leak
+- per-passage contour turns (>= 0.5 semitone), per-word timing at the
+  listening surface, full tracks underneath inspectable; a spoken-word
+  contour graph with pauses shaded
+- privacy: recordings and all derived artefacts are git-ignored
+  (see repository `.gitignore`); no audio is ever committed
+- tests in `tests/test_spoken_word.py`: synthetic reading with known
+  pitch/pause ground truth, amplitude-scaled control (level changes,
+  performance must not), and spoken delivery no-leak at a crossing pause
+
+Known limits: pitch tracker tuned for a single reading voice in quiet;
+voice quality/timbre character is not represented; whisper words are an
+alignment estimate, not a stopwatch (Tamsin). Nobody encodes "wistful"
+as a floating-point number.
+
 ## 1.4.0-sage.1
 
 Added on top of 1.3.0-sage.1:

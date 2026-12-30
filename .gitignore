@@ -1,3 +1,43 @@
 music-for-machine-ears/tests/__pycache__/
 __pycache__/
 *.pyc
+.venv/
+
+# Erin's recordings — never commit audio, in any folder, at any depth.
+# Original recordings stay on Erin's PC only.
+*.wav
+*.wave
+*.mp3
+*.m4a
+*.ogg
+*.opus
+*.flac
+*.aac
+*.wma
+**/audio/
+**/recordings/
+**/spoken/
+**/readings/
+**/transcripts/
+**/manuscripts/
+**/private/
+*.transcript.txt
+
+# Generated listening artefacts derived from recordings — also never commit.
+*_sensory_object.json
+**/sensory-objects/
+**/.mme-listening/
+out/
+*_waveform.png
+*_mel_spectrogram.png
+*_rms_energy.png
+*_spectral_centroid.png
+*_spectral_texture.png
+*_band_energy.png
+*_structural_novelty.png
+*_stereo_width.png
+*_salient_pitch.png
+*_local_pulse.png
+*_recurrence.png
+*_vocals.png
+*_spoken_word.png
